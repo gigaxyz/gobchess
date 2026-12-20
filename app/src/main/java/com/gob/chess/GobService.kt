@@ -92,10 +92,11 @@ class GobService : AccessibilityService() {
         if (calibrating) return
         if (pkg != BuildConfig.BOT_PACKAGE) {
             missing++
+            val goruntu = pkg ?: "yok"
             if (tpl == null || !prefs.contains("x1")) {
-                ui("gobchess hazır", "Botunu aç, sonra ⚙ ile kalibre et", 0.5f)
+                ui("gobchess hazır", "Hedef: ${BuildConfig.BOT_PACKAGE}\nGörülen: $goruntu", 0.5f)
             } else if (missing >= 2) {
-                ui("gobchess bekliyor", "Botunu aç, otomatik başlar", 0.5f)
+                ui("gobchess bekliyor", "Hedef: ${BuildConfig.BOT_PACKAGE}\nGörülen: $goruntu", 0.5f)
             }
             return
         }
