@@ -1,0 +1,31 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Stockfish indir
+        run: |
+          mkdir -p sf app/src/main/jniLibs/arm64-v8a
+          curl -fL -o sf.tar https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar
+          tar -xf sf.tar -C sf
+          f=$(find sf -type f -name 'stockfish*' | head -n1)
+          echo "Bulunan: $f"
+          cp "$f" app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          chmod +x app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          ls -l app/src/main/jniLibs/arm64-v8a
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gobchess-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
