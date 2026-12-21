@@ -242,12 +242,36 @@ class GobService : AccessibilityService() {
         main.postDelayed({
             capture { bmp ->
                 if (bmp == null) { calibrating = false; return@capture }
-                val r = Rect4(x1, y1, x2, y2)
+                val displaySize = android.graphics.Point()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealSize(displaySize)
+
+                val sx = bmp.width.toFloat() / displaySize.x.coerceAtLeast(1)
+                val sy = bmp.height.toFloat() / displaySize.y.coerceAtLeast(1)
+
+                val left = x1 * sx
+                val top = y1 * sy
+                val right = x2 * sx
+                val bottom = y2 * sy
+
+                val boardW = right - left
+                val boardH = bottom - top
+                val ratio = boardW / boardH.coerceAtLeast(1f)
+
+                if (left < 0f || top < 0f || right > bmp.width ||
+                    bottom > bmp.height || boardW < 200f || boardH < 200f ||
+                    kotlin.math.abs(ratio - 1f) > 0.12f) {
+                    calibrating = false
+                    ui("Kalibrasyon başarısız", "Tahta sınırları veya ölçüleri geçersiz.", 0.5f)
+                    return@capture
+                }
+
+                val r = Rect4(left, top, right, bottom)
                 val detected = Vision.detectWhite(bmp, r)
                 val white = detected ?: prefs.getBoolean("white", true)
                 val m = Vision.learn(bmp, r, white)
                 Vision.save(File(filesDir, "sablon.bin"), m)
-                prefs.edit().putFloat("x1", x1).putFloat("y1", y1).putFloat("x2", x2).putFloat("y2", y2)
+                prefs.edit().putFloat("x1", left).putFloat("y1", top).putFloat("x2", right).putFloat("y2", bottom)
                     .putBoolean("white", white).apply()
                 tpl = m; tracker = null; lastSig = null; doneSig = null; lastFen = null; failSince = 0L
                 calibrating = false
