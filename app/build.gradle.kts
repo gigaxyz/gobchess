@@ -28,8 +28,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    androidResources { noCompress += "onnx" }
 }
 
 dependencies {
     implementation("com.github.bhlangonijr:chesslib:1.3.3")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
 }
