@@ -25,7 +25,7 @@ class MainActivity : Activity() {
         }
         root.addView(TextView(this).apply { text = "gobchess"; textSize = 34f; setTextColor(Color.WHITE); typeface = android.graphics.Typeface.DEFAULT_BOLD })
         root.addView(TextView(this).apply {
-            text = "Hedef uygulama: ${BuildConfig.BOT_PACKAGE}"; textSize = 12f; setTextColor(0xFF8D99A6.toInt()); setPadding(0, px(4), 0, px(24))
+            text = "Farklı satranç uygulamaları ve tarayıcılarla kullanım"; textSize = 12f; setTextColor(0xFF8D99A6.toInt()); setPadding(0, px(4), 0, px(24))
         })
         status = TextView(this).apply { textSize = 14f; setTextColor(0xFFC8D0D8.toInt()); setPadding(0, 0, 0, px(16)); gravity = Gravity.CENTER }
         root.addView(status)
@@ -41,7 +41,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 prefs.edit().putBoolean("white", !prefs.getBoolean("white", true)).apply()
                 refreshTaraf()
-                Toast.makeText(this@MainActivity, "Botu açıp ⚙ ile tekrar kalibre et", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@MainActivity, "Oyuncu tarafı değiştirildi.", Toast.LENGTH_SHORT).show()
             }
         }
         root.addView(taraf)
@@ -57,8 +57,8 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = "1) Erişilebilirlik ayarlarında gobchess'i aç (bir kere).\n" +
                 "2) BAŞLAT'a bas, balon ekrana gelir.\n" +
-                "3) Botu başlangıç pozisyonunda aç, balondaki ⚙ ile tahtanın iki köşesine dokun. Hangi tarafta oynadığın otomatik algılanır.\n" +
-                "4) Sonrası otomatik: her hamlede tahta okunur, öneri balonda güncellenir."
+                "3) Oyuna başlangıç pozisyonunda başla. Balondaki ⚙ ile tahtanın iki köşesini seç. Oyuncu rengini yukarıdaki düğmeden belirle.\n" +
+                "4) Tahta yönü model tarafından tahmin edilir. Hamle takibi yapılır ve öneri balonda güncellenir. Tanıma doğruluğu kullanılan siteye ve tahta görünümüne göre değişebilir."
             textSize = 12f; setTextColor(0xFF8D99A6.toInt()); setPadding(0, px(28), 0, 0)
         })
         setContentView(ScrollView(this).apply { addView(root); setBackgroundColor(0xFF12161C.toInt()) })
@@ -66,8 +66,8 @@ class MainActivity : Activity() {
 
     private fun refreshTaraf() {
         val w = prefs.getBoolean("white", true)
-        val kaynak = if (prefs.contains("x1")) "kalibrasyonda algılandı" else "henüz kalibre edilmedi"
-        taraf.text = "Taraf: ${if (w) "Beyaz" else "Siyah"} ($kaynak)"
+        val kaynak = if (prefs.contains("x1")) "manuel seçim" else "henüz kalibre edilmedi"
+        taraf.text = "Oyuncu tarafı: ${if (w) "Beyaz" else "Siyah"} ($kaynak)"
     }
 
     override fun onResume() { super.onResume(); refresh(); refreshTaraf() }

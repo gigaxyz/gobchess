@@ -1,30 +1,39 @@
 name: build
+
 on:
   push:
   workflow_dispatch:
+
 jobs:
   apk:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
       - name: Stockfish indir
         run: |
+          set -euo pipefail
           mkdir -p sf app/src/main/jniLibs/arm64-v8a
-          curl -fL -o sf.tar https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar
+          curl -fL --retry 3 -o sf.tar https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar
           tar -xf sf.tar -C sf
-          f=$(find sf -type f -name 'stockfish*' | head -n1)
-          echo "Bulunan: $f"
+          f=$(find sf -type f -name 'stockfish*' -perm /111 | head -n1)
+          test -n "$f"
           cp "$f" app/src/main/jniLibs/arm64-v8a/libstockfish.so
-          chmod +x app/src/main/jniLibs/arm64-v8a/libstockfish.so
-          ls -l app/src/main/jniLibs/arm64-v8a
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-      - run: gradle assembleDebug --no-daemon
+          chmod 755 app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          test -s app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          file app/src/main/jniLibs/arm64-v8a/libstockfish.so
+
+      - name: Test ve APK oluştur
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
       - uses: actions/upload-artifact@v4
         with:
           name: gobchess-apk

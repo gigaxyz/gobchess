@@ -15,7 +15,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.github.bhlangonijr.chesslib.Side
-import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.tanh
@@ -28,12 +27,12 @@ class GobService : AccessibilityService() {
     private val busy = AtomicBoolean(false)
     @Volatile var active = false
     @Volatile private var calibrating = false
-    @Volatile private var closing = false
     private lateinit var wm: WindowManager
     private val prefs by lazy { getSharedPreferences("gob", MODE_PRIVATE) }
 
     private var bubble: View? = null
     private var lp: WindowManager.LayoutParams? = null
+    private var arrowView: ArrowView? = null
     private var title: TextView? = null
     private var sub: TextView? = null
     private var barOn: View? = null
@@ -41,16 +40,28 @@ class GobService : AccessibilityService() {
 
     private var engine: Engine? = null
     @Volatile private var tracker: Tracker? = null
-    @Volatile private var tpl: Map<Char, List<Feat>>? = null
+    @Volatile private var recognizer: ChessQueriesRecognizer? = null
     private var lastSig: FloatArray? = null
     private var doneSig: FloatArray? = null
     private var lastFen: String? = null
+    private var lastWhite: Boolean? = null
     private var failSince = 0L
-    private var missing = 0
 
     override fun onServiceConnected() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+    }
+
+    override fun onDestroy() {
+        turnActive(false)
+        main.removeCallbacks(tick)
+        try { engine?.close() } catch (_: Exception) {}
+        engine = null
+        try { recognizer?.close() } catch (_: Exception) {}
+        recognizer = null
+        instance = null
+        work.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
@@ -59,6 +70,7 @@ class GobService : AccessibilityService() {
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         turnActive(false)
         engine?.close(); engine = null
+        recognizer?.close(); recognizer = null
         instance = null
         return super.onUnbind(intent)
     }
@@ -67,13 +79,15 @@ class GobService : AccessibilityService() {
         if (on == active) return
         active = on
         if (on) {
-            closing = false; failSince = 0L; missing = 0
-            tpl = Vision.load(File(filesDir, "sablon.bin"))
+            failSince = 0L
+            if (recognizer == null) recognizer = ChessQueriesRecognizer(this)
             tracker = null; lastSig = null; doneSig = null; lastFen = null
+            buildArrowOverlay()
             buildBubble()
             main.post(tick)
         } else {
             main.removeCallbacks(tick)
+            removeArrowOverlay()
             removeBubble()
         }
     }
@@ -81,106 +95,247 @@ class GobService : AccessibilityService() {
     private val tick = object : Runnable {
         override fun run() {
             if (!active) return
-            try { step() } catch (e: Exception) {}
+            try {
+                step()
+            } catch (e: Exception) {
+                android.util.Log.e("GobChess", "İşlem döngüsü hatası", e)
+                ui("İşlem hatası", e.message ?: "Beklenmeyen hata", 0.5f)
+            }
             main.postDelayed(this, 350)
         }
     }
 
     private fun step() {
-        if (closing) return
-        val pkg = rootInActiveWindow?.packageName?.toString()
         if (calibrating) return
-        if (pkg != BuildConfig.BOT_PACKAGE) {
-            missing++
-            val goruntu = pkg ?: "yok"
-            if (tpl == null || !prefs.contains("x1")) {
-                ui("gobchess hazır", "Hedef: ${BuildConfig.BOT_PACKAGE}\nGörülen: $goruntu", 0.5f)
-            } else if (missing >= 2) {
-                ui("gobchess bekliyor", "Hedef: ${BuildConfig.BOT_PACKAGE}\nGörülen: $goruntu", 0.5f)
-            }
-            return
-        }
-        missing = 0
-        if (tpl == null || !prefs.contains("x1")) {
+        if (!prefs.contains("x1")) {
             ui("Kalibre et", "Başlangıç pozisyonundayken ⚙ düğmesine bas", 0.5f)
             return
         }
         if (busy.get()) return
-        capture { bmp -> if (bmp != null) process(bmp) }
+        capture { bmp ->
+            if (bmp != null) {
+                try {
+                    process(bmp)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+        }
     }
 
     private fun capture(done: (Bitmap?) -> Unit) {
-        busy.set(true)
+        if (!busy.compareAndSet(false, true)) return
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, work, object : TakeScreenshotCallback {
                 override fun onSuccess(r: ScreenshotResult) {
+                    var bmp: Bitmap? = null
                     try {
                         val hb = r.hardwareBuffer
-                        val hw = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
-                        val bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                        hw?.recycle(); hb.close()
-                        done(bmp)
+                        try {
+                            val wrapped = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
+                            if (wrapped != null) {
+                                try {
+                                    bmp = wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                } finally {
+                                    wrapped.recycle()
+                                }
+                            }
+                        } finally {
+                            hb.close()
+                        }
+                        val result = bmp ?: throw IllegalStateException("Ekran görüntüsü bitmap'e çevrilemedi")
+                        done(result)
+                        bmp = null
                     } catch (e: Exception) {
-                        ui("Hata", e.message ?: "okuma hatası", 0.5f)
-                    } finally { busy.set(false) }
+                        bmp?.let { if (!it.isRecycled) it.recycle() }
+                        ui("Ekran görüntüsü hatası", e.message ?: "Okuma hatası", 0.5f)
+                    } finally {
+                        busy.set(false)
+                    }
                 }
-                override fun onFailure(code: Int) { busy.set(false) }
+
+                override fun onFailure(code: Int) {
+                    busy.set(false)
+                    ui("Ekran görüntüsü alınamadı", "Erişim kodu: $code", 0.5f)
+                }
             })
-        } catch (e: Exception) { busy.set(false) }
+        } catch (e: Exception) {
+            busy.set(false)
+            ui("Ekran görüntüsü hatası", e.message ?: "Yakalama başlatılamadı", 0.5f)
+        }
     }
 
     private fun rect() = Rect4(prefs.getFloat("x1", 0f), prefs.getFloat("y1", 0f), prefs.getFloat("x2", 1f), prefs.getFloat("y2", 1f))
 
     private fun process(bmp: Bitmap) {
-        val t = tpl ?: return
+        val model = recognizer ?: return
         val white = prefs.getBoolean("white", true)
-        if (tracker == null || tracker!!.white != white) {
-            tracker = Tracker(white); lastSig = null; doneSig = null; lastFen = null
+
+        if (tracker == null) {
+            tracker = Tracker()
+            lastSig = null
+            doneSig = null
+            lastFen = null
         }
+
+        if (lastWhite != white) {
+            lastWhite = white
+            doneSig = null
+            lastFen = null
+        }
+
         val r = rect()
+
+        val coordinatesValid =
+            r.x1.isFinite() && r.y1.isFinite() &&
+            r.x2.isFinite() && r.y2.isFinite() &&
+            r.x1 >= 0f && r.y1 >= 0f &&
+            r.x2 <= bmp.width.toFloat() &&
+            r.y2 <= bmp.height.toFloat() &&
+            r.x2 > r.x1 && r.y2 > r.y1
+
+        if (!coordinatesValid) {
+            ui("Tahta alanı geçersiz", "Kalibrasyonu yeniden yap", 0.5f)
+            return
+        }
+
+        val widthFloat = r.x2 - r.x1
+        val heightFloat = r.y2 - r.y1
+
+        if (widthFloat < 200f || heightFloat < 200f ||
+            kotlin.math.abs(widthFloat / heightFloat - 1f) > 0.12f) {
+            ui("Tahta alanı geçersiz", "Kalibrasyonu yeniden yap", 0.5f)
+            return
+        }
+
+        val left = r.x1.toInt()
+        val top = r.y1.toInt()
+        val right = r.x2.toInt()
+        val bottom = r.y2.toInt()
+        val width = right - left
+        val height = bottom - top
+
         val sig = Vision.sig(bmp, r)
         val prev = lastSig
         lastSig = sig
         if (prev != null && Vision.diff(sig, prev) > 0.25f) return
+
         val d = doneSig
         if (d != null && Vision.diff(sig, d) < 0.25f) return
-        val (pl, bad) = Vision.read(bmp, r, white, t)
-        val ok = bad <= 12 && tracker!!.update(pl)
-        if (!ok) { doneSig = null; fail(); return }
+
+        val crop = Bitmap.createBitmap(bmp, left, top, width, height)
+        val result = try {
+            model.recognize(crop)
+        } catch (e: Exception) {
+            ui("Tanıma hatası", e.message ?: "V5 modeli çalıştırılamadı", 0.5f)
+            return
+        } finally {
+            crop.recycle()
+        }
+
+        val placement = result.placement
+        val rows = placement.split('/')
+        val valid = rows.size == 8 &&
+            rows.all { row ->
+                var count = 0
+                for (ch in row) {
+                    when {
+                        ch in '1'..'8' -> count += ch - '0'
+                        ch in "PNBRQKpnbrqk" -> count++
+                        else -> return@all false
+                    }
+                }
+                count == 8
+            } &&
+            placement.count { it == 'K' } == 1 &&
+            placement.count { it == 'k' } == 1 &&
+            result.meanConfidence.isFinite() &&
+            result.minConfidence.isFinite() &&
+            result.minConfidence in 0f..1f &&
+            result.meanConfidence in 0f..1f
+
+        if (!valid) {
+            doneSig = null
+            fail()
+            ui("Geçersiz tahta algısı", "V5 sonucu doğrulanamadı", 0.5f)
+            return
+        }
+
+        if (!tracker!!.update(placement)) {
+            doneSig = null
+            fail()
+            return
+        }
+
         failSince = 0L
         doneSig = sig
-        val b = tracker!!.board!!
+
+        val b = tracker!!.board ?: return
         if (b.fen == lastFen) return
-        lastFen = b.fen
+        clearArrow()
+
         if (b.legalMoves().isEmpty()) {
-            ui("Oyun bitti", if (b.isMated) "Mat" else "Pat / berabere", 0.5f); return
+            ui("Oyun bitti", if (b.isMated) "Mat" else "Pat / berabere", 0.5f)
+            return
         }
+
         try {
-            val eng = engine ?: Engine(applicationInfo.nativeLibraryDir + "/libstockfish.so").also { engine = it }
-            val res = eng.best(b.fen, 700) ?: return
+            val eng = engine ?: Engine(
+                applicationInfo.nativeLibraryDir + "/libstockfish.so"
+            ).also { engine = it }
+
+            val res = eng.best(b.fen, 700) ?: run {
+                doneSig = null
+                lastFen = null
+                return
+            }
+            if (b.legalMoves().none { it.toString().equals(res.move, ignoreCase = true) }) {
+                doneSig = null
+                lastFen = null
+                throw IllegalStateException("Motor yasal olmayan hamle döndürdü: ${res.move}")
+            }
+            lastFen = b.fen
             val my = if (white) Side.WHITE else Side.BLACK
             val myTurn = b.sideToMove == my
             val pov = if (myTurn) 1 else -1
             val cp = res.cp?.times(pov)
             val mate = res.mate?.times(pov)
+
             val frac = when {
                 mate != null -> if (mate > 0) 1f else 0f
                 cp != null -> (0.5 + 0.5 * tanh(cp / 400.0)).toFloat()
                 else -> 0.5f
             }
+
             val ev = when {
                 mate != null -> "M$mate"
                 cp != null -> String.format("%+.1f", cp / 100f)
                 else -> ""
             }
+
             val from = res.move.substring(0, 2)
             val to = res.move.substring(2, 4)
-            val promo = if (res.move.length > 4) "=" + res.move[4].uppercaseChar() else ""
+            val promo = if (res.move.length > 4)
+                "=" + res.move[4].uppercaseChar() else ""
             val glyph = glyph(charAt(b.fen.substringBefore(' '), from))
-            if (myTurn) ui("$glyph $from → $to$promo", "Sıra sende · değer $ev", frac)
-            else ui("Rakip düşünüyor…", "Beklenen: $glyph $from → $to · değer $ev", frac)
+            val blackAtBottom = kotlin.math.abs(result.directionDegrees) > 100f
+            val orientation = if (blackAtBottom) "Siyah taşlar altta" else "Beyaz taşlar altta"
+            showArrow(from, to, bmp, r, blackAtBottom, if (myTurn) Color.GREEN else Color.YELLOW)
+            val confidence = "%.0f%%".format(result.meanConfidence * 100f)
+            val minConfidence = "%.0f%%".format(result.minConfidence * 100f)
+
+            if (myTurn) {
+                ui("$glyph $from → $to$promo",
+                    "Sıra sende · $ev · $orientation · ort. $confidence · en düşük $minConfidence", frac)
+            } else {
+                ui("Rakip düşünüyor…",
+                    "Beklenen: $glyph $from → $to · $ev · $orientation · ort. $confidence · en düşük $minConfidence", frac)
+            }
         } catch (e: Exception) {
-            engine?.close(); engine = null; lastFen = null
+            engine?.close()
+            engine = null
+            lastFen = null
+            doneSig = null
             ui("Motor hatası", e.message ?: "Stockfish başlatılamadı", 0.5f)
         }
     }
@@ -194,10 +349,8 @@ class GobService : AccessibilityService() {
     private fun fail() {
         val now = SystemClock.elapsedRealtime()
         if (failSince == 0L) failSince = now
-        if (now - failSince > 10000 && !closing) {
-            closing = true
-            ui("Oyun bulunamadı", "Tahta görünmüyor, gobchess kapanıyor", 0.5f)
-            main.postDelayed({ turnActive(false) }, 2500)
+        if (now - failSince > 10000) {
+            ui("Tahta algılanamıyor", "Tahtayı görünür yapın veya yeniden kalibre edin", 0.5f)
         }
     }
 
@@ -242,42 +395,50 @@ class GobService : AccessibilityService() {
         main.postDelayed({
             capture { bmp ->
                 if (bmp == null) { calibrating = false; return@capture }
-                val displaySize = android.graphics.Point()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay.getRealSize(displaySize)
+                try {
+                    val displaySize = android.graphics.Point()
+                    @Suppress("DEPRECATION")
+                    wm.defaultDisplay.getRealSize(displaySize)
 
-                val sx = bmp.width.toFloat() / displaySize.x.coerceAtLeast(1)
-                val sy = bmp.height.toFloat() / displaySize.y.coerceAtLeast(1)
+                    val sx = bmp.width.toFloat() / displaySize.x.coerceAtLeast(1)
+                    val sy = bmp.height.toFloat() / displaySize.y.coerceAtLeast(1)
 
-                val left = x1 * sx
-                val top = y1 * sy
-                val right = x2 * sx
-                val bottom = y2 * sy
+                    val left = x1 * sx
+                    val top = y1 * sy
+                    val right = x2 * sx
+                    val bottom = y2 * sy
 
-                val boardW = right - left
-                val boardH = bottom - top
-                val ratio = boardW / boardH.coerceAtLeast(1f)
+                    val boardW = right - left
+                    val boardH = bottom - top
+                    val ratio = boardW / boardH.coerceAtLeast(1f)
 
-                if (left < 0f || top < 0f || right > bmp.width ||
-                    bottom > bmp.height || boardW < 200f || boardH < 200f ||
-                    kotlin.math.abs(ratio - 1f) > 0.12f) {
+                    if (left < 0f || top < 0f || right > bmp.width ||
+                        bottom > bmp.height || boardW < 200f || boardH < 200f ||
+                        kotlin.math.abs(ratio - 1f) > 0.12f) {
+                        calibrating = false
+                        ui("Kalibrasyon başarısız", "Tahta sınırları veya ölçüleri geçersiz.", 0.5f)
+                        return@capture
+                    }
+
+                    prefs.edit()
+                        .putFloat("x1", left)
+                        .putFloat("y1", top)
+                        .putFloat("x2", right)
+                        .putFloat("y2", bottom)
+                        .apply()
+
+                    tracker = null
+                    lastSig = null
+                    doneSig = null
+                    lastFen = null
+                    failSince = 0L
                     calibrating = false
-                    ui("Kalibrasyon başarısız", "Tahta sınırları veya ölçüleri geçersiz.", 0.5f)
-                    return@capture
-                }
 
-                val r = Rect4(left, top, right, bottom)
-                val detected = Vision.detectWhite(bmp, r)
-                val white = detected ?: prefs.getBoolean("white", true)
-                val m = Vision.learn(bmp, r, white)
-                Vision.save(File(filesDir, "sablon.bin"), m)
-                prefs.edit().putFloat("x1", left).putFloat("y1", top).putFloat("x2", right).putFloat("y2", bottom)
-                    .putBoolean("white", white).apply()
-                tpl = m; tracker = null; lastSig = null; doneSig = null; lastFen = null; failSince = 0L
-                calibrating = false
-                val taraf = if (white) "Beyaz" else "Siyah"
-                val not = if (detected == null) " (emin olunamadı, ayarlardan düzelt)" else ""
-                ui("Kalibrasyon tamam", "Taraf: $taraf$not · hamle bekleniyor…", 0.5f)
+                    val taraf = if (prefs.getBoolean("white", true)) "Beyaz" else "Siyah"
+                    ui("Kalibrasyon tamam", "Tahta kaydedildi · oyuncu tarafı: $taraf", 0.5f)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
             }
         }, 450)
     }
@@ -345,4 +506,86 @@ class GobService : AccessibilityService() {
         bubble?.let { try { wm.removeView(it) } catch (e: Exception) {} }
         bubble = null; title = null; sub = null; barOn = null; barOff = null
     }
+
+    private fun buildArrowOverlay() {
+        removeArrowOverlay()
+        val view = ArrowView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        params.gravity = Gravity.TOP or Gravity.START
+        try {
+            wm.addView(view, params)
+            arrowView = view
+        } catch (e: Exception) {
+            arrowView = null
+            ui("Ok katmanı açılamadı", e.message ?: "Ekran katmanı oluşturulamadı", 0.5f)
+        }
+    }
+
+    private fun removeArrowOverlay() {
+        val view = arrowView ?: return
+        view.clear()
+        try {
+            wm.removeView(view)
+        } catch (_: Exception) {
+        }
+        arrowView = null
+    }
+
+    private fun clearArrow() {
+        main.post {
+            arrowView?.clear()
+        }
+    }
+
+    private fun showArrow(
+        from: String,
+        to: String,
+        bmp: Bitmap,
+        r: Rect4,
+        blackAtBottom: Boolean,
+        color: Int
+    ) {
+        val view = arrowView ?: return
+
+        fun center(square: String): Pair<Float, Float>? {
+            if (square.length != 2 ||
+                square[0] !in 'a'..'h' ||
+                square[1] !in '1'..'8'
+            ) return null
+
+            val file = square[0] - 'a'
+            val rank = square[1] - '1'
+            val col = if (blackAtBottom) 7 - file else file
+            val row = if (blackAtBottom) rank else 7 - rank
+
+            val bitmapX = r.x1 + (col + 0.5f) * (r.x2 - r.x1) / 8f
+            val bitmapY = r.y1 + (row + 0.5f) * (r.y2 - r.y1) / 8f
+
+            val displaySize = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealSize(displaySize)
+
+            val screenX = bitmapX * displaySize.x / bmp.width.coerceAtLeast(1)
+            val screenY = bitmapY * displaySize.y / bmp.height.coerceAtLeast(1)
+            return screenX to screenY
+        }
+
+        val start = center(from) ?: return
+        val end = center(to) ?: return
+        main.post {
+            if (active && arrowView === view) {
+                view.setArrow(start.first, start.second, end.first, end.second, color)
+            }
+        }
+    }
+
 }

@@ -13,8 +13,6 @@ android {
         versionCode = 1
         versionName = "1.0"
         ndk { abiFilters += "arm64-v8a" }
-        val bot = (project.findProperty("botPackage") as String?) ?: "com.example.bot"
-        buildConfigField("String", "BOT_PACKAGE", "\"$bot\"")
     }
     buildFeatures { buildConfig = true }
     packaging {

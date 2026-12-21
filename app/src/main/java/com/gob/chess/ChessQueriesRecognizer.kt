@@ -14,6 +14,7 @@ import kotlin.math.exp
 data class ChessRecognition(
     val placement: String,
     val meanConfidence: Float,
+    val minConfidence: Float,
     val squareConfidences: FloatArray,
     val directionCos: Float,
     val directionSin: Float,
@@ -96,6 +97,10 @@ class ChessQueriesRecognizer(private val context: Context) : AutoCloseable {
                         "Beklenmeyen taş sınıfı sayısı."
                     }
 
+                    require(row.all { it.isFinite() }) {
+                        "Model geçersiz logit değeri üretti."
+                    }
+
                     var bestIndex = 0
                     var maxLogit = row[0]
 
@@ -118,6 +123,13 @@ class ChessQueriesRecognizer(private val context: Context) : AutoCloseable {
 
                 val cos = direction[0][0]
                 val sin = direction[0][1]
+                require(cos.isFinite() && sin.isFinite()) {
+                    "Model geçersiz yön vektörü üretti."
+                }
+                require(kotlin.math.hypot(cos.toDouble(), sin.toDouble()) > 1e-6) {
+                    "Model yön vektörü belirleyemedi."
+                }
+
                 val degrees = Math.toDegrees(
                     atan2(sin.toDouble(), cos.toDouble())
                 ).toFloat()
@@ -125,6 +137,7 @@ class ChessQueriesRecognizer(private val context: Context) : AutoCloseable {
                 return ChessRecognition(
                     placement = toFenPlacement(symbols),
                     meanConfidence = confidences.average().toFloat(),
+                    minConfidence = confidences.minOrNull() ?: 0f,
                     squareConfidences = confidences,
                     directionCos = cos,
                     directionSin = sin,

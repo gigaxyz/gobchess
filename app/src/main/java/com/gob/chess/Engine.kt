@@ -41,12 +41,28 @@ class Engine(path: String) {
                     if (it.groupValues[1] == "cp") { cp = v; mate = null } else { mate = v; cp = null }
                 }
             } else if (l.startsWith("bestmove")) {
-                val parts = l.split(' ')
+                val parts = l.trim().split(Regex("\\s+"))
                 if (parts.size < 2 || parts[1] == "(none)") return null
-                return EngRes(parts[1], cp, mate)
+                val move = parts[1]
+                if (!move.matches(Regex("[a-h][1-8][a-h][1-8][qrbn]?"))) {
+                    throw IllegalStateException("Stockfish geçersiz hamle döndürdü: $move")
+                }
+                return EngRes(move, cp, mate)
             }
         }
     }
 
-    fun close() { try { send("quit") } catch (e: Exception) {}; p.destroy() }
+    fun close() {
+        try { send("quit") } catch (_: Exception) {}
+        try {
+            if (!p.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                p.destroy()
+                if (!p.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                }
+            }
+        } catch (_: Exception) {
+            p.destroyForcibly()
+        }
+    }
 }
