@@ -57,7 +57,7 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = "1) Erişilebilirlik ayarlarında gobchess'i aç (bir kere).\n" +
                 "2) BAŞLAT'a bas, balon ekrana gelir.\n" +
-                "3) Oyuna başlangıç pozisyonunda başla. Balondaki ⚙ ile tahtanın iki köşesini seç. Oyuncu rengini yukarıdaki düğmeden belirle.\n" +
+                "3) Oyunun herhangi bir aşamasında balondaki ⚙ ile tahtanın iki köşesini seç. Oyuncu rengini doğru belirle; ilk algılamada sıra sende olmalı.\n" +
                 "4) Tahta yönü model tarafından tahmin edilir. Hamle takibi yapılır ve öneri balonda güncellenir. Tanıma doğruluğu kullanılan siteye ve tahta görünümüne göre değişebilir."
             textSize = 12f; setTextColor(0xFF8D99A6.toInt()); setPadding(0, px(28), 0, 0)
         })

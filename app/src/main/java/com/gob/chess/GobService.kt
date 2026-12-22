@@ -261,7 +261,7 @@ class GobService : AccessibilityService() {
             return
         }
 
-        if (!tracker!!.update(placement)) {
+        if (!tracker!!.update(placement, if (white) Side.WHITE else Side.BLACK)) {
             doneSig = null
             fail()
             return
