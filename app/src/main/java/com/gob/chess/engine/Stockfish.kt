@@ -11,19 +11,21 @@ data class EngineLine(val move: String, val cp: Int?, val mate: Int?)
 class Stockfish(private val path: String) : AutoCloseable {
 
     private val io = Executors.newSingleThreadExecutor()
+    private val stopIo = Executors.newSingleThreadExecutor()
     private val watchdog = Executors.newSingleThreadScheduledExecutor()
-    private val generation = AtomicInteger()
+    private val generation = AtomicInteger(0)
+    private val activeId = AtomicInteger(-1)
     private val writeLock = Any()
     @Volatile private var process: Process? = null
     private var reader: BufferedReader? = null
 
     fun analyze(fen: String, ms: Int, multiPv: Int, onResult: (List<EngineLine>?) -> Unit) {
         val id = generation.incrementAndGet()
-        send("stop")
+        stopIo.execute { if (activeId.get() < id) send("stop") }
         io.execute {
             if (id != generation.get()) return@execute
             val lines = try {
-                search(fen, ms, multiPv)
+                search(id, fen, ms, multiPv)
             } catch (e: Exception) {
                 AppLog.e("Stockfish", e)
                 kill()
@@ -34,32 +36,50 @@ class Stockfish(private val path: String) : AutoCloseable {
     }
 
     fun cancel() {
-        generation.incrementAndGet()
-        send("stop")
+        val id = generation.incrementAndGet()
+        stopIo.execute { if (activeId.get() < id) send("stop") }
     }
 
-    private fun search(fen: String, ms: Int, multiPv: Int): List<EngineLine> {
+    private fun search(id: Int, fen: String, ms: Int, multiPv: Int): List<EngineLine> {
         val p = process?.takeIf { it.isAlive } ?: start()
+        if (id != generation.get()) return emptyList()
         val guard = watchdog.schedule(Runnable { p.destroyForcibly() }, ms + 8000L, TimeUnit.MILLISECONDS)
         try {
             send("setoption name MultiPV value $multiPv")
             sync()
+            if (id != generation.get()) return emptyList()
             send("position fen $fen")
+            activeId.set(id)
             send("go movetime $ms")
-            val score = Regex("""score (cp|mate) (-?\d+)""")
-            val index = Regex("""multipv (\d+)""")
-            val pv = Regex("""\spv ([a-h][1-8][a-h][1-8][qrbn]?)""")
+
+            val bestRx = Regex("""^bestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)""")
+            val scoreRx = Regex("""\bscore (cp|mate) (-?\d+)""")
+            val indexRx = Regex("""\bmultipv (\d+)""")
+            val pvRx = Regex("""\spv ([a-h][1-8][a-h][1-8][qrbn]?)""")
             val found = sortedMapOf<Int, EngineLine>()
+            var bestMove: String? = null
+
             while (true) {
                 val line = readLine()
-                if (line.startsWith("bestmove")) break
-                val move = pv.find(line)?.groupValues?.get(1) ?: continue
-                val s = score.find(line)?.groupValues
+                if (line.startsWith("bestmove")) {
+                    bestMove = bestRx.find(line)?.groupValues?.get(1)
+                    break
+                }
+                if (line.startsWith("info string")) continue
+                val move = pvRx.find(line)?.groupValues?.get(1) ?: continue
+                val s = scoreRx.find(line)?.groupValues
                 val v = s?.get(2)?.toIntOrNull()
-                val i = index.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                val i = indexRx.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
                 found[i] = EngineLine(move, v.takeIf { s?.get(1) == "cp" }, v.takeIf { s?.get(1) == "mate" })
             }
-            return found.values.toList()
+
+            val ordered = ArrayList<EngineLine>()
+            if (bestMove != null) {
+                val hit = found.values.firstOrNull { it.move == bestMove }
+                ordered.add(hit ?: EngineLine(bestMove, null, null))
+            }
+            for (l in found.values) if (ordered.none { it.move == l.move }) ordered.add(l)
+            return ordered
         } finally {
             guard.cancel(false)
         }
@@ -69,17 +89,23 @@ class Stockfish(private val path: String) : AutoCloseable {
         val p = ProcessBuilder(path).redirectErrorStream(true).start()
         process = p
         reader = p.inputStream.bufferedReader()
-        send("uci")
-        while (readLine() != "uciok") Unit
-        send("setoption name Threads value 2")
-        send("setoption name Hash value 64")
-        sync()
+        val bootGuard = watchdog.schedule(Runnable { p.destroyForcibly() }, 10_000L, TimeUnit.MILLISECONDS)
+        try {
+            send("uci")
+            while (readLine().trim() != "uciok") Unit
+            send("setoption name Threads value 2")
+            send("setoption name Hash value 64")
+            sync()
+        } finally {
+            bootGuard.cancel(false)
+        }
+        AppLog.i("Stockfish hazır")
         return p
     }
 
     private fun sync() {
         send("isready")
-        while (readLine() != "readyok") Unit
+        while (readLine().trim() != "readyok") Unit
     }
 
     private fun readLine(): String = reader?.readLine() ?: throw IllegalStateException("Motor kapandı")
@@ -90,8 +116,7 @@ class Stockfish(private val path: String) : AutoCloseable {
             try {
                 p.outputStream.write((command + "\n").toByteArray())
                 p.outputStream.flush()
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
     }
 
@@ -102,9 +127,11 @@ class Stockfish(private val path: String) : AutoCloseable {
     }
 
     override fun close() {
-        cancel()
-        io.execute { send("quit"); kill() }
+        generation.incrementAndGet()
+        stopIo.execute { send("stop"); send("quit") }
+        io.execute { kill() }
+        stopIo.shutdown()
         io.shutdown()
-        watchdog.shutdown()
+        watchdog.shutdownNow()
     }
 }

@@ -9,6 +9,7 @@ object BoardLocator {
     private val OFF = floatArrayOf(0.10f, 0.90f)
     private val PROBE = intArrayOf(0, 0, 0, 4, 1, 6, 3, 2, 4, 4, 6, 1, 7, 3, 7, 6)
     private const val SMALL = 360
+    private const val SEP_SQ = 625
 
     private class Cand(val inl: Int, val x: Int, val y: Int, val s: Int)
     private class Fit(val score: Float, val x: Float, val y: Float, val s: Float)
@@ -35,7 +36,7 @@ object BoardLocator {
                     while (p < PROBE.size) {
                         val py = y + off[PROBE[p]][0]
                         val q = PROBE[p + 1]
-                        if (colorDist(small.at(x + off[q][0], py), small.at(x + off[q + 1][0], py)) > 25f) hits++
+                        if (colorDistSq(small.at(x + off[q][0], py), small.at(x + off[q + 1][0], py)) > SEP_SQ) hits++
                         p += 2
                     }
                     if (hits >= 6) {
@@ -84,8 +85,7 @@ object BoardLocator {
     fun backgrounds(f: Frame, x: Float, y: Float, s: Float): IntArray {
         val c = s / 8f
         return IntArray(64) { i ->
-            val r = i / 8
-            val q = i % 8
+            val r = i / 8; val q = i % 8
             val x0 = (x + (q + OFF[0]) * c).toInt(); val x1 = (x + (q + OFF[1]) * c).toInt()
             val y0 = (y + (r + OFF[0]) * c).toInt(); val y1 = (y + (r + OFF[1]) * c).toInt()
             median4(f.at(x0, y0), f.at(x1, y0), f.at(x0, y1), f.at(x1, y1))
@@ -108,8 +108,9 @@ object BoardLocator {
     private fun classify(cells: IntArray): Pair<Int, Float> {
         val m = classColors(cells)
         val sep = colorDist(m[0], m[1])
+        val threshSq = (sep * 0.30f) * (sep * 0.30f)
         var inl = 0
-        for (i in 0 until 64) if (colorDist(cells[i], m[(i / 8 + i % 8) % 2]) < sep * 0.30f) inl++
+        for (i in 0 until 64) if (colorDistSq(cells[i], m[(i / 8 + i % 8) % 2]) < threshSq) inl++
         return inl to sep
     }
 

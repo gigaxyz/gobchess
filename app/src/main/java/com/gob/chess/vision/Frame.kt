@@ -12,12 +12,14 @@ class Frame(
 
 data class BoardRect(val x: Int, val y: Int, val size: Int)
 
-internal fun colorDist(a: Int, b: Int): Float {
+internal fun colorDistSq(a: Int, b: Int): Int {
     val r = ((a shr 16) and 255) - ((b shr 16) and 255)
     val g = ((a shr 8) and 255) - ((b shr 8) and 255)
     val bl = (a and 255) - (b and 255)
-    return sqrt((r * r + g * g + bl * bl).toFloat())
+    return r * r + g * g + bl * bl
 }
+
+internal fun colorDist(a: Int, b: Int): Float = sqrt(colorDistSq(a, b).toFloat())
 
 internal fun median4(a: Int, b: Int, c: Int, d: Int): Int {
     fun ch(s: Int): Int {

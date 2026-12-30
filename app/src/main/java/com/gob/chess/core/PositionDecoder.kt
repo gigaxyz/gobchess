@@ -7,14 +7,20 @@ import kotlin.math.ln
 object PositionDecoder {
     const val CLASSES = ".PNBRQKpnbrqk"
     val START = expand("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR")
+    private val CHAR_IDX = IntArray(128) { -1 }.also { a ->
+        CLASSES.forEachIndexed { i, c -> a[c.code] = i }
+    }
 
     private const val MIN_MARGIN = 3.0
     private const val MAX_MISMATCH = 2
 
-    fun expand(fen: String): String = buildString {
-        for (ch in fen.substringBefore(' ')) when {
-            ch in '1'..'8' -> repeat(ch - '0') { append('.') }
-            ch != '/' -> append(ch)
+    fun expand(fen: String): String = buildString(64) {
+        for (ch in fen) {
+            if (ch == ' ') break
+            when {
+                ch in '1'..'8' -> repeat(ch - '0') { append('.') }
+                ch != '/' -> append(ch)
+            }
         }
     }
 
@@ -28,13 +34,17 @@ object PositionDecoder {
         val logp = Array(64) { s -> DoubleArray(13) { ln(maxOf(p[s][it].toDouble(), 1e-6)) } }
         val board = Board().also { it.loadFromFen(current.fen) }
         val found = HashMap<String, Pair<Double, List<Move>>>()
-        val path = ArrayList<Move>()
+        val path = ArrayList<Move>(2)
 
         fun visit(depth: Int) {
             val placement = expand(board.fen)
-            if (placement !in found || found.getValue(placement).second.size > path.size) {
+            val existing = found[placement]
+            if (existing == null || existing.second.size > path.size) {
                 var score = 0.0
-                for (s in 0 until 64) score += logp[s][CLASSES.indexOf(placement[s])]
+                for (s in 0 until 64) {
+                    val idx = CHAR_IDX[placement[s].code]
+                    score += if (idx >= 0) logp[s][idx] else -13.8
+                }
                 found[placement] = score to ArrayList(path)
             }
             if (depth == 0) return
@@ -64,7 +74,7 @@ object PositionDecoder {
         val before = expand(current.fen)
         for (s in 0 until 64) {
             if (before[s] == placement[s]) continue
-            if (p[s][CLASSES.indexOf(placement[s])] < 0.5f) return null
+            if (p[s][CHAR_IDX[placement[s].code]] < 0.5f) return null
             if (changed != null && !changed[s]) return null
         }
         return moves

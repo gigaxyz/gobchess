@@ -5,6 +5,9 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
+import com.gob.chess.util.AppLog
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -17,23 +20,38 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
 
     private companion object {
         const val MODEL = "models/cq-vit-s-644-v5-seed1-onnx-int8-r1.onnx"
+        const val CACHE_NAME = "cq_model_v5_int8.onnx"
         const val SIZE = 644
         val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }
 
     private val env = OrtEnvironment.getEnvironment()
+    private var loggedDir = false
     private val session = lazy {
-        val bytes = context.assets.open(MODEL).use { it.readBytes() }
+        val model = ensureModelFile()
         val options = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(4)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         }
-        env.createSession(bytes, options)
+        env.createSession(model.absolutePath, options).also { s ->
+            AppLog.i("ONNX hazır (${model.length() / 1024} KB) girdi=${s.inputNames} çıktı=${s.outputNames}")
+        }
     }
     private val buffer = ByteBuffer.allocateDirect(3 * SIZE * SIZE * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val pixels = IntArray(SIZE * SIZE)
+
+    private fun ensureModelFile(): File {
+        val dst = File(context.cacheDir, CACHE_NAME)
+        if (dst.exists() && dst.length() > 1024L) return dst
+        val tmp = File(context.cacheDir, "$CACHE_NAME.tmp")
+        context.assets.open(MODEL).use { input ->
+            FileOutputStream(tmp).use { output -> input.copyTo(output, 64 * 1024) }
+        }
+        if (dst.exists()) dst.delete()
+        return if (tmp.renameTo(dst)) dst else tmp
+    }
 
     fun recognize(f: Frame, r: BoardRect): Reading {
         val safeSize = minOf(r.size, f.width, f.height).coerceAtLeast(1)
@@ -56,19 +74,50 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         }
         buffer.rewind()
 
-        OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())).use { input ->
-            session.value.run(mapOf("image" to input)).use { out ->
+        val sess = session.value
+        val inputName = sess.inputNames.firstOrNull() ?: "image"
+        val input = OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong()))
+        try {
+            val out = sess.run(mapOf(inputName to input))
+            try {
+                val logitsOpt = out.get("logits")
+                require(logitsOpt.isPresent) { "Modelde 'logits' yok: ${sess.outputNames}" }
                 @Suppress("UNCHECKED_CAST")
-                val logits = (out.get("logits").get().value as Array<Array<FloatArray>>)[0]
-                require(logits.size == 64 && logits[0].size == 13) { "Beklenmeyen model çıktısı" }
-                @Suppress("UNCHECKED_CAST")
-                val heading = out.get("direction")
-                val dir = if (heading.isPresent) (heading.get().value as Array<FloatArray>)[0] else null
-                val black = dir?.let { abs(Math.toDegrees(atan2(it[1], it[0]).toDouble())) > 100.0 }
-                return Reading(Array(64) { softmax(logits[it]) }, black)
+                val logits = (logitsOpt.get().value as Array<Array<FloatArray>>)[0]
+                require(logits.size == 64 && logits[0].size == 13) {
+                    "Beklenmeyen logits boyutu: ${logits.size}x${logits.firstOrNull()?.size}"
+                }
+                return Reading(Array(64) { softmax(logits[it]) }, parseDirection(out))
+            } finally {
+                out.close()
             }
+        } finally {
+            input.close()
         }
     }
+
+    private fun parseDirection(out: OrtSession.Result): Boolean? = runCatching {
+        val opt = out.get("direction")
+        if (!opt.isPresent) return@runCatching null
+        val raw = opt.get().value
+        val dir = when (raw) {
+            is Array<*> -> raw.firstOrNull() as? FloatArray
+            is FloatArray -> raw
+            else -> null
+        }
+        if (dir == null || dir.size < 2) return@runCatching null
+        val deg = Math.toDegrees(atan2(dir[1].toDouble(), dir[0].toDouble()))
+        if (!loggedDir) {
+            loggedDir = true
+            AppLog.i("ONNX direction ham=${dir.joinToString(",")} açı=${deg.toInt()}°")
+        }
+        abs(deg) > 100.0
+    }.onFailure {
+        if (!loggedDir) {
+            loggedDir = true
+            AppLog.w("ONNX direction okunamadı: ${it.message}")
+        }
+    }.getOrNull()
 
     private fun softmax(v: FloatArray): FloatArray {
         require(v.all { it.isFinite() }) { "Model geçersiz sayı üretti" }

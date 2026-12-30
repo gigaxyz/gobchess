@@ -10,6 +10,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityWindowInfo
 import com.gob.chess.util.AppLog
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 
 class ScreenCapture(
     private val service: AccessibilityService,
@@ -17,15 +18,24 @@ class ScreenCapture(
     private val hideOverlays: (Boolean) -> Unit
 ) {
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var cancelled = false
+    private var pending: Runnable? = null
 
-    fun capture(done: (Frame?) -> Unit) {
+    fun cancel() {
+        cancelled = true
+        pending?.let { main.removeCallbacks(it) }
+        pending = null
+    }
+
+    fun capture(onFailure: ((Int) -> Unit)? = null, done: (Frame?) -> Unit) {
+        cancelled = false
         if (Build.VERSION.SDK_INT >= 34) {
             val apps = service.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             val win = apps.firstOrNull { it.isActive } ?: apps.firstOrNull { it.isFocused } ?: apps.firstOrNull()
             if (win != null) {
                 val bounds = Rect().also { win.getBoundsInScreen(it) }
                 try {
-                    service.takeScreenshotOfWindow(win.id, executor, callback(bounds, false, done))
+                    service.takeScreenshotOfWindow(win.id, executor, callback(bounds, false, onFailure, done))
                     return
                 } catch (e: Exception) {
                     AppLog.w("Pencere görüntüsü alınamadı: ${e.message}")
@@ -33,38 +43,57 @@ class ScreenCapture(
             }
         }
         hideOverlays(true)
-        main.postDelayed({
+        val task = Runnable {
+            pending = null
+            if (cancelled) { hideOverlays(false); return@Runnable }
             try {
-                service.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback(null, true, done))
+                service.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback(null, true, onFailure, done))
             } catch (e: Exception) {
                 AppLog.e("Ekran görüntüsü", e)
                 hideOverlays(false)
-                executor.execute { done(null) }
-            }
-        }, 80)
-    }
-
-    private fun callback(bounds: Rect?, restore: Boolean, done: (Frame?) -> Unit) =
-        object : AccessibilityService.TakeScreenshotCallback {
-            override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                if (restore) main.post { hideOverlays(false) }
-                done(convert(result, bounds))
-            }
-
-            override fun onFailure(errorCode: Int) {
-                if (restore) main.post { hideOverlays(false) }
-                AppLog.w("Ekran görüntüsü hatası: $errorCode")
-                done(null)
+                safeDeliver(done, null)
             }
         }
+        pending = task
+        main.postDelayed(task, 80)
+    }
+
+    private fun safeDeliver(done: (Frame?) -> Unit, frame: Frame?) {
+        try {
+            executor.execute { done(frame) }
+        } catch (_: RejectedExecutionException) {}
+    }
+
+    private fun callback(
+        bounds: Rect?, restore: Boolean,
+        onFailure: ((Int) -> Unit)?, done: (Frame?) -> Unit
+    ) = object : AccessibilityService.TakeScreenshotCallback {
+        override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+            if (restore) main.post { hideOverlays(false) }
+            if (cancelled) {
+                try { result.hardwareBuffer.close() } catch (_: Exception) {}
+                return
+            }
+            done(convert(result, bounds))
+        }
+
+        override fun onFailure(errorCode: Int) {
+            if (restore) main.post { hideOverlays(false) }
+            AppLog.w("Ekran görüntüsü hatası: $errorCode")
+            onFailure?.invoke(errorCode)
+            if (!cancelled) done(null)
+        }
+    }
 
     private fun convert(result: AccessibilityService.ScreenshotResult, bounds: Rect?): Frame? = try {
         val hb = result.hardwareBuffer
-        val bmp = hb.use {
-            val wrapped = Bitmap.wrapHardwareBuffer(it, result.colorSpace)
+        val bmp = try {
+            val wrapped = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
             val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
             wrapped?.recycle()
             copy
+        } finally {
+            hb.close()
         }
         bmp?.let { b ->
             var image = b

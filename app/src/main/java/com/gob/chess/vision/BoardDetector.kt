@@ -30,6 +30,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         set(v) { if (field != v) { field = v; resetGame() } }
 
     private var rect: BoardRect? = null
+    private var lastRect: BoardRect? = null
     private var previous: IntArray? = null
     private var processed: IntArray? = null
     private var accepted: IntArray? = null
@@ -42,7 +43,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
     private var modelRotated = false
 
     fun reset() {
-        rect = null; lastSeen = 0L; modelRotated = false
+        rect = null; lastRect = null; lastSeen = 0L; modelRotated = false
         resetGame()
     }
 
@@ -66,9 +67,10 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         } else {
             if (r != null && ++bad < 3) return Event.Idle
             val m = manual?.let { BoardLocator.snap(f, it) ?: it.takeIf { c -> BoardLocator.isBoard(f, c) } }
-            r = m ?: if (autoLocate) BoardLocator.locate(f) else null
+            val near = if (m == null) lastRect?.let { BoardLocator.snap(f, it) } else null
+            r = m ?: near ?: if (autoLocate) BoardLocator.locate(f) else null
             if (r == null) return if (now - lastSeen > LOST_MS) Event.Lost else Event.Searching
-            rect = r
+            rect = r; lastRect = r
             previous = null; processed = null; accepted = null
             still = 0; bad = 0; retryCount = 0; retryAt = 0L
         }
@@ -83,10 +85,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
         val done = processed
         val same = done != null && SquareAnalyzer.changed(done, cur).none { it }
-        if (!same) {
-            retryCount = 0
-            retryAt = 0L
-        }
+        if (!same) { retryCount = 0; retryAt = 0L }
         val retrying = same && retryAt != 0L && now >= retryAt
         if (same && !retrying) return Event.Idle
         retryAt = 0L
@@ -112,22 +111,16 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
         return when (val u = tracker.accept(probs, changed, marks, !black, retrying)) {
             is GameTracker.Update.Position -> {
-                accepted = cur
-                retryCount = 0
-                retryAt = 0L
+                accepted = cur; retryCount = 0; retryAt = 0L
                 Event.Position(u.fen, area, black, u.sideGuessed)
             }
             GameTracker.Update.Unchanged -> {
                 if (seen == tracker.placement) accepted = cur
-                retryCount = 0
-                retryAt = 0L
+                retryCount = 0; retryAt = 0L
                 Event.Idle
             }
             is GameTracker.Update.Rejected -> {
-                if (retryCount < MAX_RETRIES) {
-                    retryCount++
-                    retryAt = now + RETRY_MS
-                }
+                if (retryCount < MAX_RETRIES) { retryCount++; retryAt = now + RETRY_MS }
                 Event.Rejected(u.reason)
             }
         }

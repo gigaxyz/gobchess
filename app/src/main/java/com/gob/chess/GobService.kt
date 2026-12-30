@@ -46,10 +46,12 @@ class GobService : AccessibilityService() {
     private lateinit var engine: Stockfish
     private val prefs by lazy { getSharedPreferences("gob", MODE_PRIVATE) }
 
-    private var session = 0
+    @Volatile private var session = 0
     private var fen: String? = null
     private var boardRect: BoardRect? = null
     private var calibrating = false
+    private var sideGuessed = false
+    private var captureFails = 0
 
     private var bubble: View? = null
     private var title: TextView? = null
@@ -59,7 +61,7 @@ class GobService : AccessibilityService() {
     private var arrows: ArrowOverlay? = null
     private var calibrationView: View? = null
 
-    var isActive = false
+    @Volatile var isActive = false
         private set
 
     override fun onServiceConnected() {
@@ -92,15 +94,16 @@ class GobService : AccessibilityService() {
         isActive = on
         session++
         main.removeCallbacksAndMessages(null)
+        capture.cancel()
         if (on) {
-            fen = null; boardRect = null
+            fen = null; boardRect = null; sideGuessed = false; captureFails = 0
             val saved = savedRect()
             visionThread.execute { detector.reset(); detector.manual = saved }
             addArrows(); addBubble()
             show("Tahta aranıyor…", "")
             loop(session)
         } else {
-            engine.cancel(); calibrating = false
+            engine.cancel(); calibrating = false; sideGuessed = false
             removeView(calibrationView); calibrationView = null
             removeView(arrows); arrows = null
             removeView(bubble); bubble = null
@@ -116,7 +119,8 @@ class GobService : AccessibilityService() {
         val forced = when (settings.sideMode) { 1 -> false; 2 -> true; else -> null }
         val auto = settings.autoDetectBoard
         val wait = settings.stabilityLevel + 1
-        capture.capture { frame ->
+        var lastCode: Int? = null
+        capture.capture(onFailure = { code -> lastCode = code }) { frame ->
             var event: BoardDetector.Event = BoardDetector.Event.Idle
             var error: String? = null
             if (frame != null && s == session) try {
@@ -130,10 +134,18 @@ class GobService : AccessibilityService() {
             }
             main.post {
                 if (s != session) return@post
-                if (error != null) {
+                if (frame == null) {
+                    if (++captureFails >= 5) {
+                        val hint = lastCode?.let { "kod $it" } ?: "izni kontrol et"
+                        show("Ekran alınamıyor", hint)
+                    }
+                    main.postDelayed({ loop(s) }, INTERVAL_MS)
+                } else if (error != null) {
+                    captureFails = 0
                     show("Tanıma hatası", error)
                     main.postDelayed({ loop(s) }, 3000)
                 } else {
+                    captureFails = 0
                     handle(event)
                     if (isActive && event !== BoardDetector.Event.Lost) {
                         main.postDelayed({ loop(s) }, INTERVAL_MS)
@@ -161,11 +173,11 @@ class GobService : AccessibilityService() {
     }
 
     private fun clearSuggestion() {
-        fen = null; engine.cancel(); arrows?.clear()
+        fen = null; sideGuessed = false; engine.cancel(); arrows?.clear()
     }
 
     private fun analyze(p: BoardDetector.Event.Position) {
-        clearSuggestion(); fen = p.fen; boardRect = p.rect
+        clearSuggestion(); fen = p.fen; boardRect = p.rect; sideGuessed = p.sideGuessed
         val board = Board().also { it.loadFromFen(p.fen) }
         val legal = board.legalMoves().map { it.toString().lowercase() }.toSet()
         if (legal.isEmpty()) {
@@ -342,6 +354,7 @@ class GobService : AccessibilityService() {
 
         val sub = label("", 12f, 0xFF8D99A6.toInt()).apply {
             setOnClickListener {
+                if (!sideGuessed) return@setOnClickListener
                 val s = session
                 visionThread.execute {
                     val event = detector.flipSideToMove()

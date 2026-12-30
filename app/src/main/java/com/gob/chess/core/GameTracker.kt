@@ -1,6 +1,8 @@
 package com.gob.chess.core
 
 import com.github.bhlangonijr.chesslib.Board
+import com.gob.chess.util.AppLog
+import kotlin.math.abs
 
 class GameTracker {
 
@@ -17,12 +19,20 @@ class GameTracker {
 
     fun reset() { board = null; history.clear() }
 
+    private fun sqName(i: Int) = "${'a' + (i % 8)}${'8' - (i / 8)}"
+
     fun accept(
         p: Array<FloatArray>, changed: BooleanArray?, marks: BooleanArray,
         bottomIsWhite: Boolean, confirmed: Boolean
     ): Update {
         val seen = PositionDecoder.argmax(p)
-        val minP = (0 until 64).minOf { p[it].maxOf { v -> v } }
+        val maxes = FloatArray(64) { p[it].maxOf { v -> v } }
+        var weakSq = 0
+        for (i in 1 until 64) if (maxes[i] < maxes[weakSq]) weakSq = i
+        val sorted = maxes.sortedArray()
+        val minP = sorted[0]
+        val secondMinP = sorted[1]
+        val avgP = maxes.sum() / 64f
         val current = board
 
         if (current != null) {
@@ -53,8 +63,21 @@ class GameTracker {
             }
         }
 
-        if (minP < 0.6f) return Update.Rejected("düşük güven %${(minP * 100).toInt()}")
-        if (current != null && !confirmed) return Update.Rejected("açıklanamayan değişim, tekrar bakılıyor")
+        val strongEnough = minP >= 0.6f ||
+            (confirmed && avgP >= 0.90f && secondMinP >= 0.60f && minP >= 0.40f)
+        if (!strongEnough) {
+            val detail = "düşük güven ${sqName(weakSq)}=%${(minP * 100).toInt()}"
+            AppLog.i("Red: $detail (parça='${seen[weakSq]}', ort=%${(avgP * 100).toInt()}, onay=$confirmed)")
+            return Update.Rejected(detail)
+        }
+        if (current != null && !confirmed) {
+            AppLog.i("Red: açıklanamayan değişim, tekrar bakılıyor (en zayıf ${sqName(weakSq)}=%${(minP * 100).toInt()})")
+            return Update.Rejected("açıklanamayan değişim, tekrar bakılıyor")
+        }
+        if (!basicValid(seen)) {
+            AppLog.i("Red: temel satranç kuralına aykırı diziliş")
+            return Update.Rejected("geçersiz konum")
+        }
 
         val movers = (0 until 64).filter { marks[it] && seen[it] != '.' }
             .map { seen[it].isUpperCase() }.toSet()
@@ -87,19 +110,22 @@ class GameTracker {
         return "$rows ${if (white) "w" else "b"} $castle - 0 1"
     }
 
-    private fun attacked(p: String, white: Boolean): Boolean {
+    private fun basicValid(p: String): Boolean {
         if (p.count { it == 'K' } != 1 || p.count { it == 'k' } != 1) return false
+        if ((p.take(8) + p.takeLast(8)).any { it == 'P' || it == 'p' }) return false
+        if (p.count { it == 'P' } > 8 || p.count { it == 'p' } > 8) return false
+        if (p.count { it.isUpperCase() } > 16 || p.count { it.isLowerCase() } > 16) return false
+        val a = p.indexOf('K'); val b = p.indexOf('k')
+        return !(abs(a / 8 - b / 8) <= 1 && abs(a % 8 - b % 8) <= 1)
+    }
+
+    private fun attacked(p: String, white: Boolean): Boolean {
+        if (!basicValid(p)) return false
         return Board().also { it.loadFromFen(fenOf(p, white, "-")) }.isKingAttacked
     }
 
     private fun buildFen(p: String, white: Boolean): String? {
-        if (p.count { it == 'K' } != 1 || p.count { it == 'k' } != 1) return null
-        if ((p.take(8) + p.takeLast(8)).any { it == 'P' || it == 'p' }) return null
-        if (p.count { it == 'P' } > 8 || p.count { it == 'p' } > 8) return null
-        if (p.count { it.isUpperCase() } > 16 || p.count { it.isLowerCase() } > 16) return null
-        val a = p.indexOf('K')
-        val b = p.indexOf('k')
-        if (kotlin.math.abs(a / 8 - b / 8) <= 1 && kotlin.math.abs(a % 8 - b % 8) <= 1) return null
+        if (!basicValid(p)) return null
         if (attacked(p, !white)) return null
         val castle = buildString {
             if (p[60] == 'K' && p[63] == 'R') append('K')
