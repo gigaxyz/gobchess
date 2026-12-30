@@ -10,8 +10,8 @@ android {
         applicationId = "com.gob.chess"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "3.0"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildFeatures { buildConfig = true }
