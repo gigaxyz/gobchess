@@ -111,11 +111,7 @@ class GobService : AccessibilityService() {
     }
 
     private fun loop(s: Int) {
-        if (s != session || !isActive) return
-        if (calibrating) {
-            main.postDelayed({ loop(s) }, INTERVAL_MS)
-            return
-        }
+        if (s != session || !isActive || calibrating) return
         val forced = when (settings.sideMode) { 1 -> false; 2 -> true; else -> null }
         val auto = settings.autoDetectBoard
         val wait = settings.stabilityLevel + 1
@@ -133,7 +129,7 @@ class GobService : AccessibilityService() {
                 error = e.message ?: e.javaClass.simpleName
             }
             main.post {
-                if (s != session) return@post
+                if (s != session || calibrating) return@post
                 if (frame == null) {
                     if (++captureFails >= 5) {
                         val hint = lastCode?.let { "kod $it" } ?: "izni kontrol et"
@@ -163,7 +159,8 @@ class GobService : AccessibilityService() {
             }
             BoardDetector.Event.Lost -> {
                 clearSuggestion(); show("Oyun bulunamadı", "Kapatılıyor…")
-                main.postDelayed({ turnActive(false) }, 2500)
+                val s = session
+                main.postDelayed({ if (s == session && isActive) turnActive(false) }, 2500)
             }
             is BoardDetector.Event.Rejected -> {
                 clearSuggestion(); show("Okunuyor…", e.reason)
@@ -174,6 +171,15 @@ class GobService : AccessibilityService() {
 
     private fun clearSuggestion() {
         fen = null; sideGuessed = false; engine.cancel(); arrows?.clear()
+    }
+
+    private fun flipTurnNow() {
+        if (fen == null) return
+        val s = session
+        visionThread.execute {
+            val event = detector.flipSideToMove()
+            main.post { if (s == session && isActive) handle(event) }
+        }
     }
 
     private fun analyze(p: BoardDetector.Event.Position) {
@@ -196,6 +202,7 @@ class GobService : AccessibilityService() {
     }
 
     private fun present(p: BoardDetector.Event.Position, lines: List<EngineLine>) {
+        // UCI standardı: score cp/mate her zaman sırası gelen taraf lehinedir (beyaz değil)
         val whiteToMove = p.fen.split(' ')[1] == "w"
         val myTurn = whiteToMove != p.blackAtBottom
         val sign = if (myTurn) 1 else -1
@@ -231,7 +238,7 @@ class GobService : AccessibilityService() {
         val glyph = "♙♘♗♖♕♔♟♞♝♜♛♚".getOrNull("PNBRQKpnbrqk".indexOf(PositionDecoder.expand(p.fen)[index]))
         val promo = if (best.move.length > 4) "=" + best.move[4].uppercaseChar() else ""
         val label = "${glyph ?: ""} $from→${best.move.substring(2, 4)}$promo"
-        val side = if (p.sideGuessed) " · sıra tahmini, yanlışsa buraya dokun" else ""
+        val side = if (p.sideGuessed) " · sıra tahmini, yanlışsa ⇄ veya buraya dokun" else ""
         show(if (myTurn) label else "Rakip · $label", "$eval$side")
     }
 
@@ -239,13 +246,16 @@ class GobService : AccessibilityService() {
         if (!prefs.contains("x1")) return null
         val x = prefs.getFloat("x1", 0f).toInt()
         val y = prefs.getFloat("y1", 0f).toInt()
-        val size = (prefs.getFloat("x2", 0f).toInt() - x)
+        val size = prefs.getFloat("x2", 0f).toInt() - x
         return if (size >= 180) BoardRect(x, y, size) else null
     }
 
     private fun startCalibration() {
         if (calibrating) return
-        calibrating = true; clearSuggestion()
+        calibrating = true
+        clearSuggestion()
+        main.removeCallbacksAndMessages(null)
+        capture.cancel()
         val points = ArrayList<Pair<Float, Float>>()
         val view = TextView(this).apply {
             text = "Tahtanın SOL ÜST köşesine dokun"
@@ -269,13 +279,14 @@ class GobService : AccessibilityService() {
         val w = maxOf(p[0].first, p[1].first) - x; val h = maxOf(p[0].second, p[1].second) - y
         val size = (w + h) / 2f
         if (size < 200 || kotlin.math.abs(w - h) > size * 0.15f) {
-            show("Kalibrasyon başarısız", "Köşeleri daha dikkatli seç"); return
+            show("Kalibrasyon başarısız", "Köşeleri daha dikkatli seç")
+        } else {
+            prefs.edit().putFloat("x1", x).putFloat("y1", y).putFloat("x2", x + size).apply()
+            val rect = BoardRect(x.toInt(), y.toInt(), size.toInt())
+            visionThread.execute { detector.reset(); detector.manual = rect }
+            show("Kalibrasyon tamam", "")
         }
-        prefs.edit().putFloat("x1", x).putFloat("y1", y)
-            .putFloat("x2", x + size).putFloat("y2", y + size).apply()
-        val rect = BoardRect(x.toInt(), y.toInt(), size.toInt())
-        visionThread.execute { detector.reset(); detector.manual = rect }
-        show("Kalibrasyon tamam", "")
+        if (isActive) loop(session)
     }
 
     private fun show(head: String, detail: String) {
@@ -340,8 +351,12 @@ class GobService : AccessibilityService() {
         }
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val t = label("gobchess", 19f, Color.WHITE)
+        val flip = label("⇄", 18f, 0xFFAAB4BE.toInt()).apply {
+            setPadding(px(8), 0, px(8), 0)
+            setOnClickListener { flipTurnNow() }
+        }
         val gear = label("⚙", 19f, 0xFFAAB4BE.toInt()).apply {
-            setPadding(px(10), 0, px(10), 0)
+            setPadding(px(8), 0, px(10), 0)
             setOnClickListener { startCalibration() }
             setOnLongClickListener {
                 startActivity(Intent(this@GobService, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -350,17 +365,10 @@ class GobService : AccessibilityService() {
         }
         val close = label("✕", 17f, 0xFFAAB4BE.toInt()).apply { setOnClickListener { turnActive(false) } }
         head.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(gear); head.addView(close)
+        head.addView(flip); head.addView(gear); head.addView(close)
 
         val sub = label("", 12f, 0xFF8D99A6.toInt()).apply {
-            setOnClickListener {
-                if (!sideGuessed) return@setOnClickListener
-                val s = session
-                visionThread.execute {
-                    val event = detector.flipSideToMove()
-                    main.post { if (s == session) handle(event) }
-                }
-            }
+            setOnClickListener { if (sideGuessed) flipTurnNow() }
         }
         val bar = LinearLayout(this)
         val on = View(this).apply { background = shape(0xFF2ECC71.toInt(), 4) }
@@ -368,9 +376,9 @@ class GobService : AccessibilityService() {
         bar.addView(on, LinearLayout.LayoutParams(0, px(6), 0.5f))
         bar.addView(off, LinearLayout.LayoutParams(0, px(6), 0.5f))
 
-        root.addView(head, LinearLayout.LayoutParams(px(230), -2))
-        root.addView(sub, LinearLayout.LayoutParams(px(230), -2))
-        root.addView(bar, LinearLayout.LayoutParams(px(230), px(6)).apply { topMargin = px(8) })
+        root.addView(head, LinearLayout.LayoutParams(px(250), -2))
+        root.addView(sub, LinearLayout.LayoutParams(px(250), -2))
+        root.addView(bar, LinearLayout.LayoutParams(px(250), px(6)).apply { topMargin = px(8) })
 
         val lp = WindowManager.LayoutParams(
             -2, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,

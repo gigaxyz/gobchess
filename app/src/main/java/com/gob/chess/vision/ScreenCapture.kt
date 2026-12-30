@@ -11,6 +11,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.gob.chess.util.AppLog
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
 
 class ScreenCapture(
     private val service: AccessibilityService,
@@ -18,24 +19,27 @@ class ScreenCapture(
     private val hideOverlays: (Boolean) -> Unit
 ) {
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var cancelled = false
+    private val requestSeq = AtomicInteger(0)
     private var pending: Runnable? = null
 
     fun cancel() {
-        cancelled = true
+        requestSeq.incrementAndGet()
         pending?.let { main.removeCallbacks(it) }
         pending = null
     }
 
     fun capture(onFailure: ((Int) -> Unit)? = null, done: (Frame?) -> Unit) {
-        cancelled = false
+        val reqId = requestSeq.incrementAndGet()
+        pending?.let { main.removeCallbacks(it) }
+        pending = null
+
         if (Build.VERSION.SDK_INT >= 34) {
             val apps = service.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             val win = apps.firstOrNull { it.isActive } ?: apps.firstOrNull { it.isFocused } ?: apps.firstOrNull()
             if (win != null) {
                 val bounds = Rect().also { win.getBoundsInScreen(it) }
                 try {
-                    service.takeScreenshotOfWindow(win.id, executor, callback(bounds, false, onFailure, done))
+                    service.takeScreenshotOfWindow(win.id, executor, callback(reqId, bounds, false, onFailure, done))
                     return
                 } catch (e: Exception) {
                     AppLog.w("Pencere görüntüsü alınamadı: ${e.message}")
@@ -45,32 +49,32 @@ class ScreenCapture(
         hideOverlays(true)
         val task = Runnable {
             pending = null
-            if (cancelled) { hideOverlays(false); return@Runnable }
+            if (reqId != requestSeq.get()) { hideOverlays(false); return@Runnable }
             try {
-                service.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback(null, true, onFailure, done))
+                service.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback(reqId, null, true, onFailure, done))
             } catch (e: Exception) {
                 AppLog.e("Ekran görüntüsü", e)
                 hideOverlays(false)
-                safeDeliver(done, null)
+                safeDeliver(reqId, done, null)
             }
         }
         pending = task
         main.postDelayed(task, 80)
     }
 
-    private fun safeDeliver(done: (Frame?) -> Unit, frame: Frame?) {
+    private fun safeDeliver(reqId: Int, done: (Frame?) -> Unit, frame: Frame?) {
         try {
-            executor.execute { done(frame) }
+            executor.execute { if (reqId == requestSeq.get()) done(frame) }
         } catch (_: RejectedExecutionException) {}
     }
 
     private fun callback(
-        bounds: Rect?, restore: Boolean,
+        reqId: Int, bounds: Rect?, restore: Boolean,
         onFailure: ((Int) -> Unit)?, done: (Frame?) -> Unit
     ) = object : AccessibilityService.TakeScreenshotCallback {
         override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
             if (restore) main.post { hideOverlays(false) }
-            if (cancelled) {
+            if (reqId != requestSeq.get()) {
                 try { result.hardwareBuffer.close() } catch (_: Exception) {}
                 return
             }
@@ -79,9 +83,10 @@ class ScreenCapture(
 
         override fun onFailure(errorCode: Int) {
             if (restore) main.post { hideOverlays(false) }
+            if (reqId != requestSeq.get()) return
             AppLog.w("Ekran görüntüsü hatası: $errorCode")
             onFailure?.invoke(errorCode)
-            if (!cancelled) done(null)
+            done(null)
         }
     }
 

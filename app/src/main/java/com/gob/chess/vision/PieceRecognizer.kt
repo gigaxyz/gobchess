@@ -5,6 +5,11 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import com.gob.chess.util.AppLog
 import java.io.File
 import java.io.FileOutputStream
@@ -13,6 +18,7 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.exp
+import kotlin.math.hypot
 
 class PieceRecognizer(private val context: Context) : AutoCloseable {
 
@@ -38,19 +44,43 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
             AppLog.i("ONNX hazır (${model.length() / 1024} KB) girdi=${s.inputNames} çıktı=${s.outputNames}")
         }
     }
+
     private val buffer = ByteBuffer.allocateDirect(3 * SIZE * SIZE * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val pixels = IntArray(SIZE * SIZE)
+    private val scaledBmp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+    private val scaledCanvas = Canvas(scaledBmp)
+    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
+    private val srcRect = Rect()
+    private val dstRect = Rect(0, 0, SIZE, SIZE)
 
     private fun ensureModelFile(): File {
         val dst = File(context.cacheDir, CACHE_NAME)
-        if (dst.exists() && dst.length() > 1024L) return dst
+        val marker = File(context.cacheDir, "$CACHE_NAME.ok")
+        val expectedLen = try {
+            context.assets.openFd(MODEL).use { it.length }
+        } catch (_: Exception) {
+            -1L
+        }
+        val ready = dst.exists() && dst.length() > 1024L &&
+            if (expectedLen > 0L) dst.length() == expectedLen else marker.exists()
+        if (ready) return dst
+
         val tmp = File(context.cacheDir, "$CACHE_NAME.tmp")
         context.assets.open(MODEL).use { input ->
             FileOutputStream(tmp).use { output -> input.copyTo(output, 64 * 1024) }
         }
+        check(tmp.length() > 1024L && (expectedLen <= 0L || tmp.length() == expectedLen)) {
+            "Model kopyası eksik (${tmp.length()} / $expectedLen)"
+        }
         if (dst.exists()) dst.delete()
-        return if (tmp.renameTo(dst)) dst else tmp
+        if (tmp.renameTo(dst)) {
+            try { marker.writeText("${dst.length()}") } catch (_: Exception) {}
+            return dst
+        }
+        return tmp
     }
 
     fun recognize(f: Frame, r: BoardRect): Reading {
@@ -60,10 +90,13 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         val crop = Bitmap.createBitmap(
             f.pixels, y * f.width + x, f.width, safeSize, safeSize, Bitmap.Config.ARGB_8888
         )
-        val scaled = Bitmap.createScaledBitmap(crop, SIZE, SIZE, true)
-        scaled.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
-        if (scaled !== crop) scaled.recycle()
-        crop.recycle()
+        try {
+            srcRect.set(0, 0, safeSize, safeSize)
+            scaledCanvas.drawBitmap(crop, srcRect, dstRect, blitPaint)
+        } finally {
+            crop.recycle()
+        }
+        scaledBmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
         val plane = SIZE * SIZE
         for (i in 0 until plane) {
@@ -105,13 +138,20 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
             is FloatArray -> raw
             else -> null
         }
-        if (dir == null || dir.size < 2) return@runCatching null
+        if (dir == null || dir.size < 2 || !dir[0].isFinite() || !dir[1].isFinite()) return@runCatching null
+        val norm = hypot(dir[0].toDouble(), dir[1].toDouble())
         val deg = Math.toDegrees(atan2(dir[1].toDouble(), dir[0].toDouble()))
         if (!loggedDir) {
             loggedDir = true
-            AppLog.i("ONNX direction ham=${dir.joinToString(",")} açı=${deg.toInt()}°")
+            AppLog.i("ONNX direction ham=${dir.joinToString(",")} norm=${"%.3f".format(norm)} açı=${deg.toInt()}°")
         }
-        abs(deg) > 100.0
+        if (norm < 1e-3) return@runCatching null
+        val a = abs(deg)
+        when {
+            a >= 120.0 -> true
+            a <= 60.0 -> false
+            else -> null
+        }
     }.onFailure {
         if (!loggedDir) {
             loggedDir = true
@@ -130,5 +170,6 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
 
     override fun close() {
         if (session.isInitialized()) session.value.close()
+        if (!scaledBmp.isRecycled) scaledBmp.recycle()
     }
 }

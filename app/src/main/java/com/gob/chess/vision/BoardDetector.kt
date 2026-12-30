@@ -2,6 +2,8 @@ package com.gob.chess.vision
 
 import com.gob.chess.core.GameTracker
 import com.gob.chess.core.PositionDecoder
+import com.gob.chess.util.AppLog
+import kotlin.math.abs
 
 class BoardDetector(private val recognizer: PieceRecognizer, private val tracker: GameTracker) {
 
@@ -18,8 +20,11 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
     private companion object {
         const val LOST_MS = 10_000L
-        const val RETRY_MS = 1_200L
-        const val MAX_RETRIES = 3
+        const val RESET_GAP_MS = 2_000L
+        const val LOCATE_INTERVAL_MS = 1_400L
+        const val FAST_RETRY_MS = 1_200L
+        const val SLOW_RETRY_MS = 5_000L
+        const val MAX_FAST_RETRIES = 3
         val START_REVERSED = PositionDecoder.START.reversed()
     }
 
@@ -39,17 +44,20 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
     private var retryCount = 0
     private var lastSeen = 0L
     private var retryAt = 0L
+    private var nextLocateAt = 0L
     private var blackBottom: Boolean? = null
-    private var modelRotated = false
+    private var outputIsScreenOrder: Boolean? = null
+    private var loggedBoard = false
 
     fun reset() {
-        rect = null; lastRect = null; lastSeen = 0L; modelRotated = false
+        rect = null; lastRect = null; lastSeen = 0L; nextLocateAt = 0L
         resetGame()
     }
 
     private fun resetGame() {
         previous = null; processed = null; accepted = null
-        still = 0; bad = 0; retryCount = 0; retryAt = 0L; blackBottom = null
+        still = 0; bad = 0; retryCount = 0; retryAt = 0L
+        blackBottom = null; loggedBoard = false
         tracker.reset()
     }
 
@@ -59,20 +67,37 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         return Event.Position(fen, r, blackBottom ?: false, false)
     }
 
+    private fun hamming(a: String, b: String): Int {
+        var d = 0
+        for (i in 0 until minOf(a.length, b.length)) if (a[i] != b[i]) d++
+        return d + abs(a.length - b.length)
+    }
+
     fun process(f: Frame, now: Long): Event {
         if (lastSeen == 0L) lastSeen = now
         var r = rect
         if (r != null && BoardLocator.isBoard(f, r)) {
             bad = 0
+            nextLocateAt = 0L
         } else {
             if (r != null && ++bad < 3) return Event.Idle
             val m = manual?.let { BoardLocator.snap(f, it) ?: it.takeIf { c -> BoardLocator.isBoard(f, c) } }
             val near = if (m == null) lastRect?.let { BoardLocator.snap(f, it) } else null
-            r = m ?: near ?: if (autoLocate) BoardLocator.locate(f) else null
+            r = m ?: near ?: if (autoLocate && now >= nextLocateAt) {
+                nextLocateAt = now + LOCATE_INTERVAL_MS
+                BoardLocator.locate(f)
+            } else null
             if (r == null) return if (now - lastSeen > LOST_MS) Event.Lost else Event.Searching
+
+            val wasGap = now - lastSeen > RESET_GAP_MS
+            val moved = lastRect?.let {
+                abs(r.x - it.x) > 12 || abs(r.y - it.y) > 12 || abs(r.size - it.size) > 12
+            } ?: true
+            if (wasGap || moved) resetGame()
+
             rect = r; lastRect = r
             previous = null; processed = null; accepted = null
-            still = 0; bad = 0; retryCount = 0; retryAt = 0L
+            still = 0; bad = 0; retryCount = 0; retryAt = 0L; nextLocateAt = 0L
         }
         lastSeen = now
         val area: BoardRect = r
@@ -92,18 +117,32 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
         val reading = recognizer.recognize(f, area)
         processed = cur
-        var probs = if (modelRotated) reading.probs.reversedArray() else reading.probs
-        var seen = PositionDecoder.argmax(probs)
-        if (seen == START_REVERSED) {
-            modelRotated = !modelRotated
-            probs = probs.reversedArray()
-            seen = PositionDecoder.argmax(probs)
+        val rawSeen = PositionDecoder.argmax(reading.probs)
+        val rawDistStart = hamming(rawSeen, PositionDecoder.START)
+        val rawDistRev = hamming(rawSeen, START_REVERSED)
+
+        if (outputIsScreenOrder == null) {
+            if (rawDistRev <= 4 && rawDistRev + 8 < rawDistStart) {
+                outputIsScreenOrder = true
+                AppLog.i("Model çıktı sırası algılandı: EKRAN sırası (hata=$rawDistRev)")
+            } else if (rawDistStart <= 4 && (forcedBlackBottom == true || reading.blackAtBottom == true)) {
+                outputIsScreenOrder = false
+                AppLog.i("Model çıktı sırası algılandı: FEN sırası (hata=$rawDistStart)")
+            }
         }
+
         val black = forcedBlackBottom
-            ?: if (blackBottom == null || seen == PositionDecoder.START)
-                reading.blackAtBottom ?: blackBottom ?: false
+            ?: if (blackBottom == null || rawDistStart <= 4 || rawDistRev <= 4)
+                reading.blackAtBottom ?: blackBottom ?: (rawDistRev <= 4 && rawDistRev + 8 < rawDistStart)
             else blackBottom!!
         blackBottom = black
+
+        val probs = if (outputIsScreenOrder == true && black) reading.probs.reversedArray() else reading.probs
+        val seen = PositionDecoder.argmax(probs)
+        if (!loggedBoard) {
+            loggedBoard = true
+            AppLog.i("İlk okuma (black=$black, screenOrder=$outputIsScreenOrder):\n${seen.chunked(8).joinToString("\n")}")
+        }
 
         fun toFenOrder(a: BooleanArray) = BooleanArray(64) { a[if (black) 63 - it else it] }
         val changed = accepted?.let { toFenOrder(SquareAnalyzer.changed(it, cur)) }
@@ -120,7 +159,9 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
                 Event.Idle
             }
             is GameTracker.Update.Rejected -> {
-                if (retryCount < MAX_RETRIES) { retryCount++; retryAt = now + RETRY_MS }
+                val delay = if (retryCount < MAX_FAST_RETRIES) FAST_RETRY_MS else SLOW_RETRY_MS
+                if (retryCount < MAX_FAST_RETRIES) retryCount++
+                retryAt = now + delay
                 Event.Rejected(u.reason)
             }
         }

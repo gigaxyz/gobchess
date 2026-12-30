@@ -11,7 +11,7 @@ object BoardLocator {
     private const val SMALL = 360
     private const val SEP_SQ = 625
 
-    private class Cand(val inl: Int, val x: Int, val y: Int, val s: Int)
+    private class Cand(val inl: Int, val sep: Float, val x: Int, val y: Int, val s: Int)
     private class Fit(val score: Float, val x: Float, val y: Float, val s: Float)
 
     fun locate(f: Frame): BoardRect? {
@@ -48,7 +48,7 @@ object BoardLocator {
                             )
                         }
                         val (inl, sep) = classify(cells)
-                        if (sep > 25f && inl >= 50) cands.add(Cand(inl, x, y, s))
+                        if (sep > 25f && inl >= 50) cands.add(Cand(inl, sep, x, y, s))
                     }
                     x += 2
                 }
@@ -57,14 +57,15 @@ object BoardLocator {
             s += 3
         }
         cands.sortWith(
-            compareByDescending<Cand> { it.inl }.thenByDescending { it.x }
-                .thenByDescending { it.y }.thenByDescending { it.s }
+            compareByDescending<Cand> { it.inl }
+                .thenByDescending { it.sep }
+                .thenByDescending { it.s }
         )
         val seeds = ArrayList<Cand>()
         for (c in cands) {
             val t = c.s / 24f
             if (seeds.all { abs(c.x - it.x) > t || abs(c.y - it.y) > t || abs(c.s - it.s) > t }) seeds.add(c)
-            if (seeds.size >= 24) break
+            if (seeds.size >= 12) break
         }
         val best = seeds.mapNotNull { refine(f, it.x * k, it.y * k, it.s * k) }.maxByOrNull { it.score }
         return best?.let { toRect(f, it) }
@@ -132,12 +133,16 @@ object BoardLocator {
     }
 
     private fun refine(f: Frame, x0: Float, y0: Float, s0: Float): Fit? {
+        val (quickInl, quickSep) = classify(backgrounds(f, x0, y0, s0))
+        if (quickInl < 36 || quickSep < 18f) return null
+        val maxSide = min(f.width, f.height) + 4
         var x = x0; var y = y0; var s = s0; var value = 0f
         for (inc in intArrayOf(4, 1)) {
             val r = if (inc == 4) (s / 8f * 0.35f).toInt() else 4
             var bv = -1f; var bx = x; var by = y; var bs = s
             for (ds in -r..r step inc) {
                 val ns = s + ds
+                if (ns < 64f || ns > maxSide) continue
                 var vx = -1f; var cx = x; var vy = -1f; var cy = y
                 for (dx in -r..r step inc) {
                     if (x + dx < -2 || x + dx + ns > f.width + 2) continue
@@ -162,7 +167,7 @@ object BoardLocator {
     }
 
     private fun toRect(f: Frame, t: Fit): BoardRect {
-        val size = min(t.s.roundToInt(), min(f.width, f.height))
+        val size = min(t.s.roundToInt(), min(f.width, f.height)).coerceAtLeast(1)
         val x = t.x.roundToInt().coerceIn(0, f.width - size)
         val y = t.y.roundToInt().coerceIn(0, f.height - size)
         return BoardRect(x + f.originX, y + f.originY, size)
