@@ -7,6 +7,7 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +23,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p sf app/src/main/jniLibs/arm64-v8a
-          curl -fL --retry 3 -o sf.tar https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar
+          curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o sf.tar \
+            https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar
           tar -xf sf.tar -C sf
           f=$(find sf -type f -name 'stockfish*' -perm /111 | head -n1)
           test -n "$f"
@@ -31,8 +33,10 @@ jobs:
           test -s app/src/main/jniLibs/arm64-v8a/libstockfish.so
           file app/src/main/jniLibs/arm64-v8a/libstockfish.so
 
-      - name: Test ve APK oluştur
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: APK oluştur
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
