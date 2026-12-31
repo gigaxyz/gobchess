@@ -24,8 +24,8 @@ class GameTracker {
     private fun sqName(i: Int) = "${'a' + (i % 8)}${'8' - (i / 8)}"
 
     /**
-     * Optik hızlı doğrulama: sadece temiz 2-kare hamle/alış ve 4-kare rok hareketlerini
-     * ONNX çalıştırmadan ~2 ms içinde onaylar. En küçük belirsizlikte null döner → ONNX devreye girer.
+     * Kenar-enerjili hızlı optik doğrulama: temiz 2-kare hamle/alış ve 4-kare rok hareketlerini
+     * ONNX ve ekstra bekleme olmadan ilk karede (~2 ms) onaylar. Küçük hamle noktalarını yok sayar.
      */
     fun tryFastMove(diff: SquareAnalyzer.PieceDiff): Update? {
         val current = board ?: return null
@@ -36,10 +36,19 @@ class GameTracker {
         for (s in 0 until 64) {
             val d = diff.diffCount[s]
             if (d > maxDiff) maxDiff = d
-            if (d >= 6) changed.add(s)
+            if (d >= 5) changed.add(s)
         }
-        // Sadece vurgu değişimi veya kare tıklama: ONNX çağırmaya gerek yok
-        if (changed.isEmpty() && maxDiff <= 2) return Update.Unchanged
+        // Sadece vurgu/renk değişimi: ONNX'e gerek yok
+        if (changed.isEmpty() && maxDiff <= 3) return Update.Unchanged
+
+        // Kullanıcı taşa tıklayıp küçük legal hamle noktaları açtıysa bekleme/ONNX yapma
+        val onlyDots = changed.isNotEmpty() && changed.all { s ->
+            diff.occA[s] <= 0.11f && diff.occB[s] <= 0.11f &&
+                diff.edgeSumA[s] <= 10 && diff.edgeSumB[s] <= 10 &&
+                diff.diffCount[s] <= 14
+        }
+        if (onlyDots) return Update.Unchanged
+
         if (changed.size != 2 && changed.size != 4) return null
 
         var matchedMove: Move? = null
@@ -50,7 +59,7 @@ class GameTracker {
 
         for (m in current.legalMoves()) {
             val uci = m.toString().lowercase()
-            if (uci.length != 4) continue // Terfi → ONNX sınıflandırsın
+            if (uci.length != 4) continue // Terfi → ONNX
             val from = (7 - (uci[1] - '1')) * 8 + (uci[0] - 'a')
             val to = (7 - (uci[3] - '1')) * 8 + (uci[2] - 'a')
             if (from !in 0..63 || to !in 0..63) continue
@@ -72,7 +81,7 @@ class GameTracker {
             for (q in sqs) if (q !in changed) { allIn = false; break }
             if (!allIn) continue
 
-            if (matchedMove != null) return null // Çift aday → ONNX
+            if (matchedMove != null) return null
             matchedMove = m
             matchedFrom = from
             matchedTo = to
@@ -95,26 +104,24 @@ class GameTracker {
             filled = intArrayOf(matchedTo)
         }
 
-        // Fiziksel doluluk doğrulaması
+        // Fiziksel yerleşim doğrulaması (animasyon sırasında yarım kaymış taşları eler)
         for (v in vacated) {
-            if (diff.occA[v] < 0.16f || diff.occB[v] >= 0.09f) return null
+            if (diff.edgeSumA[v] < 7 && diff.occA[v] < 0.14f) return null
+            if (diff.edgeSumB[v] > 4 || diff.occB[v] > 0.10f) return null
         }
         for (f in filled) {
-            if (diff.occB[f] < 0.16f) return null
+            if (diff.edgeSumB[f] < 7 || diff.occB[f] < 0.13f) return null
         }
-        // Alış varsa hedef karesinde net piksel değişimi olmalı
-        if (!matchedCastle && before[matchedTo] != '.' && diff.diffCount[matchedTo] < 12) return null
+        // Alışta hedef karede belirgin siluet/renk değişimi olmalı
+        if (!matchedCastle && before[matchedTo] != '.' && diff.diffCount[matchedTo] < 10) return null
 
-        // Normal hamlede taşın parlaklığı bariz şekilde ters düşmemeli (beyaz↔siyah koruması)
+        // İç gövde parlaklığı koruması (kontur hariç; beyaz↔siyah karışmasını önler)
         if (!matchedCastle &&
-            diff.fgCountA[matchedFrom] >= 15 && diff.fgCountB[matchedTo] >= 15 &&
-            diff.bgLumA[matchedFrom] in 45f..215f && diff.bgLumB[matchedTo] in 45f..215f
-        ) {
-            if (abs(diff.fgLumA[matchedFrom] - diff.fgLumB[matchedTo]) > 90f) return null
-        }
+            diff.bodyCountA[matchedFrom] >= 8 && diff.bodyCountB[matchedTo] >= 8 &&
+            abs(diff.bodyLumA[matchedFrom] - diff.bodyLumB[matchedTo]) > 105f
+        ) return null
 
-        // Güvenli şekilde ilerlet
-        if (sqs.any { diff.diffCount[it] < 6 }) return null
+        if (sqs.any { diff.diffCount[it] < 5 }) return null
         history.addLast(current.fen)
         current.doMove(move)
         while (history.size > 40) history.removeFirst()

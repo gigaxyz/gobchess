@@ -11,6 +11,14 @@ data class EngineLine(val move: String, val cp: Int?, val mate: Int?)
 
 class Stockfish(private val path: String) : AutoCloseable {
 
+    private companion object {
+        val BEST_RX = Regex("""^bestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)""")
+        val DEPTH_RX = Regex("""\bdepth (\d+)""")
+        val SCORE_RX = Regex("""\bscore (cp|mate) (-?\d+)""")
+        val INDEX_RX = Regex("""\bmultipv (\d+)""")
+        val PV_RX = Regex("""\spv ([a-h][1-8][a-h][1-8][qrbn]?)""")
+    }
+
     private val io = Executors.newSingleThreadExecutor()
     private val stopIo = Executors.newSingleThreadExecutor()
     private val watchdog = Executors.newSingleThreadScheduledExecutor()
@@ -20,6 +28,17 @@ class Stockfish(private val path: String) : AutoCloseable {
     @Volatile private var process: Process? = null
     private var reader: BufferedReader? = null
     private var lastMultiPv = -1
+
+    /** Servis bağlanırken arka planda UCI el sıkışmasını tamamlar; ilk hamle beklemez. */
+    fun warmup() {
+        io.execute {
+            try {
+                if (process?.isAlive != true) start()
+            } catch (e: Exception) {
+                AppLog.w("Stockfish ön ısıtma atlandı: ${e.message}")
+            }
+        }
+    }
 
     fun analyze(
         fen: String,
@@ -88,6 +107,7 @@ class Stockfish(private val path: String) : AutoCloseable {
                 lastMultiPv = multiPv
             }
             if (id != generation.get()) return emptyList()
+            val searchStartMs = System.nanoTime() / 1_000_000L
             send("position fen $fen")
             synchronized(writeLock) {
                 if (id != generation.get()) return emptyList()
@@ -95,32 +115,32 @@ class Stockfish(private val path: String) : AutoCloseable {
                 sendUnlocked("go movetime $ms")
             }
 
-            val bestRx = Regex("""^bestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)""")
-            val depthRx = Regex("""\bdepth (\d+)""")
-            val scoreRx = Regex("""\bscore (cp|mate) (-?\d+)""")
-            val indexRx = Regex("""\bmultipv (\d+)""")
-            val pvRx = Regex("""\spv ([a-h][1-8][a-h][1-8][qrbn]?)""")
             val found = sortedMapOf<Int, EngineLine>()
             val slotDepths = HashMap<Int, Int>()
             val bestDepths = HashMap<String, Pair<Int, EngineLine>>()
             var bestMove: String? = null
-            var lastEmitMs = 0L
-            var lastEmittedMove: String? = null
             var maxDepth = 0
+
+            var emittedMove: String? = null
+            var emittedDepth = 0
+            var lastEmitMs = 0L
+            var candidateMove: String? = null
+            var candidateSinceMs = 0L
 
             while (true) {
                 val line = readLine()
                 if (line.startsWith("bestmove")) {
-                    bestMove = bestRx.find(line)?.groupValues?.get(1)
+                    bestMove = BEST_RX.find(line)?.groupValues?.get(1)
                     break
                 }
                 if (line.startsWith("info string")) continue
-                val move = pvRx.find(line)?.groupValues?.get(1) ?: continue
-                val d = depthRx.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val s = scoreRx.find(line)?.groupValues
+                val move = PV_RX.find(line)?.groupValues?.get(1) ?: continue
+                val d = DEPTH_RX.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val s = SCORE_RX.find(line)?.groupValues
                 val v = s?.get(2)?.toIntOrNull()
-                val i = indexRx.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                val i = INDEX_RX.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
                 val entry = EngineLine(move, v.takeIf { s?.get(1) == "cp" }, v.takeIf { s?.get(1) == "mate" })
+
                 if (d >= (slotDepths[i] ?: -1)) {
                     slotDepths[i] = d
                     found[i] = entry
@@ -129,19 +149,42 @@ class Stockfish(private val path: String) : AutoCloseable {
                 val prev = bestDepths[move]
                 if (prev == null || d >= prev.first) bestDepths[move] = d to entry
 
-                // Canlı ara sonuç: derinlik 7'ye ulaştığı anda ilk oku hemen göster
                 if (onProgress != null && id == generation.get() && maxDepth >= 7) {
-                    val primary = found[1]?.move
+                    val primary = found[1] ?: continue
+                    val pDepth = slotDepths[1] ?: d
                     val nowMs = System.nanoTime() / 1_000_000L
-                    val shouldEmit = primary != null && (
-                        lastEmittedMove == null ||
-                            (primary != lastEmittedMove && nowMs - lastEmitMs >= 110L) ||
-                            nowMs - lastEmitMs >= 260L
-                        )
-                    if (shouldEmit) {
-                        lastEmittedMove = primary
-                        lastEmitMs = nowMs
-                        onProgress(buildOrdered(primary, found, bestDepths), maxDepth)
+
+                    if (emittedMove == null) {
+                        val readyMulti = multiPv <= 1 || found.size >= minOf(multiPv, 2) || nowMs - searchStartMs >= 95L
+                        if (readyMulti) {
+                            emittedMove = primary.move
+                            emittedDepth = pDepth
+                            lastEmitMs = nowMs
+                            onProgress(buildOrdered(primary.move, found, bestDepths), pDepth)
+                        }
+                    } else if (primary.move == emittedMove) {
+                        candidateMove = null
+                        if (nowMs - lastEmitMs >= 260L) {
+                            emittedDepth = maxOf(emittedDepth, pDepth)
+                            lastEmitMs = nowMs
+                            onProgress(buildOrdered(emittedMove, found, bestDepths), pDepth)
+                        }
+                    } else {
+                        if (candidateMove != primary.move) {
+                            candidateMove = primary.move
+                            candidateSinceMs = nowMs
+                        }
+                        val oldEval = bestDepths[emittedMove]?.second
+                        val bigGain = (primary.mate != null && (oldEval?.mate == null || primary.mate > oldEval.mate)) ||
+                            (primary.cp != null && oldEval?.cp != null && primary.cp - oldEval.cp >= 25)
+                        val heldLong = nowMs - candidateSinceMs >= 180L && pDepth >= emittedDepth
+                        if ((pDepth >= emittedDepth + 1 && bigGain) || heldLong) {
+                            emittedMove = primary.move
+                            emittedDepth = pDepth
+                            candidateMove = null
+                            lastEmitMs = nowMs
+                            onProgress(buildOrdered(primary.move, found, bestDepths), pDepth)
+                        }
                     }
                 }
             }
@@ -164,6 +207,7 @@ class Stockfish(private val path: String) : AutoCloseable {
             while (readLine().trim() != "uciok") Unit
             send("setoption name Threads value $threads")
             send("setoption name Hash value 64")
+            send("setoption name Move Overhead value 10")
             sync()
         } finally {
             bootGuard.cancel(false)

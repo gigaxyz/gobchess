@@ -9,9 +9,9 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
     sealed class Event {
         object Idle : Event()
-        object Searching : Event()
+        class Searching(val clearUi: Boolean) : Event()
         object Lost : Event()
-        class Rejected(val reason: String) : Event()
+        class Rejected(val reason: String, val soft: Boolean = false) : Event()
         class Position(
             val fen: String, val rect: BoardRect,
             val blackAtBottom: Boolean, val sideGuessed: Boolean
@@ -20,10 +20,11 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
     private companion object {
         const val LOST_MS = 10_000L
-        const val RESET_GAP_MS = 2_000L
+        const val CLEAR_UI_MS = 2_200L
+        const val RESET_GAP_MS = 8_000L
         const val LOCATE_INTERVAL_MS = 1_400L
-        const val FAST_RETRY_MS = 1_200L
-        const val SLOW_RETRY_MS = 5_000L
+        const val FAST_RETRY_MS = 900L
+        const val SLOW_RETRY_MS = 4_000L
         const val MAX_FAST_RETRIES = 3
         val START_REVERSED = PositionDecoder.START.reversed()
     }
@@ -42,21 +43,33 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
     private var still = 0
     private var bad = 0
     private var retryCount = 0
+    private var rejectStreak = 0
     private var lastSeen = 0L
     private var retryAt = 0L
     private var nextLocateAt = 0L
     private var blackBottom: Boolean? = null
     private var outputIsScreenOrder: Boolean? = null
     private var loggedBoard = false
+    private var forceReadNext = false
 
     fun reset() {
-        rect = null; lastRect = null; lastSeen = 0L; nextLocateAt = 0L
+        rect = null; lastRect = null; lastSeen = 0L; nextLocateAt = 0L; forceReadNext = false
+        resetGame()
+    }
+
+    fun setManualLocked(r: BoardRect?) {
+        manual = r
+        rect = r
+        lastRect = r
+        lastSeen = 0L
+        nextLocateAt = 0L
+        forceReadNext = (r != null)
         resetGame()
     }
 
     private fun resetGame() {
         previous = null; processed = null; accepted = null
-        still = 0; bad = 0; retryCount = 0; retryAt = 0L
+        still = 0; bad = 0; retryCount = 0; retryAt = 0L; rejectStreak = 0
         blackBottom = null; loggedBoard = false
         tracker.reset()
     }
@@ -75,70 +88,98 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
     fun process(f: Frame, now: Long): Event {
         if (lastSeen == 0L) lastSeen = now
+        val forcedRead = forceReadNext && manual != null
         var r = rect
-        if (r != null && BoardLocator.isBoard(f, r)) {
+
+        if (forcedRead) {
+            r = manual
+            forceReadNext = false
+            bad = 0
+            nextLocateAt = 0L
+        } else if (r != null && BoardLocator.isBoard(f, r, relaxed = true)) {
             bad = 0
             nextLocateAt = 0L
         } else {
-            if (r != null && ++bad < 3) return Event.Idle
-            val m = manual?.let { BoardLocator.snap(f, it) ?: it.takeIf { c -> BoardLocator.isBoard(f, c) } }
+            val badLimit = if (manual != null) 5 else 4
+            if (r != null && ++bad < badLimit) return Event.Idle
+            val m = manual?.let { c ->
+                c.takeIf { BoardLocator.isBoard(f, it, relaxed = true) }
+                    ?: BoardLocator.snap(f, c)
+            }
             val near = if (m == null) lastRect?.let { BoardLocator.snap(f, it) } else null
             r = m ?: near ?: if (autoLocate && now >= nextLocateAt) {
                 nextLocateAt = now + LOCATE_INTERVAL_MS
                 BoardLocator.locate(f)
             } else null
-            if (r == null) return if (now - lastSeen > LOST_MS) Event.Lost else Event.Searching
+
+            if (r == null) {
+                val gap = now - lastSeen
+                return if (gap > LOST_MS) Event.Lost else Event.Searching(clearUi = gap > CLEAR_UI_MS)
+            }
 
             val wasGap = now - lastSeen > RESET_GAP_MS
             val moved = lastRect?.let {
-                abs(r.x - it.x) > 12 || abs(r.y - it.y) > 12 || abs(r.size - it.size) > 12
+                val tol = maxOf(28, it.size / 25)
+                abs(r.x - it.x) > tol || abs(r.y - it.y) > tol || abs(r.size - it.size) > tol
             } ?: true
-            if (wasGap || moved) resetGame()
-
+            if (wasGap || moved) {
+                resetGame()
+            } else {
+                // Aynı tahta pop-up sonrası geri geldi: oyunu ve fast-path durumunu koru
+                previous = null
+                bad = 0
+                nextLocateAt = 0L
+            }
             rect = r; lastRect = r
-            previous = null; processed = null; accepted = null
             still = 0; bad = 0; retryCount = 0; retryAt = 0L; nextLocateAt = 0L
         }
-        lastSeen = now
-        val area: BoardRect = r
 
+        lastSeen = now
+        val area: BoardRect = r ?: return Event.Searching(clearUi = false)
         val cur = SquareAnalyzer.sample(f, area)
         val prev = previous
         previous = cur
-        still = if (prev != null && SquareAnalyzer.changed(prev, cur).none { it }) still + 1 else 0
-        if (still < requiredStill) return Event.Idle
 
         val done = processed
-        val same = done != null && SquareAnalyzer.changed(done, cur).none { it }
-        if (!same) { retryCount = 0; retryAt = 0L }
-        val retrying = same && retryAt != 0L && now >= retryAt
-        if (same && !retrying) return Event.Idle
-        retryAt = 0L
+        val sameRaw = done != null && SquareAnalyzer.changed(done, cur).none { it }
+        if (!forcedRead && !sameRaw) { retryCount = 0; retryAt = 0L }
+        val retrying = !forcedRead && sameRaw && retryAt != 0L && now >= retryAt
+        if (!forcedRead && sameRaw && !retrying) return Event.Idle
 
-        // Hızlı optik yol: temiz normal hamle, alış ve rok hareketlerinde ONNX'i atla (~2 ms)
+        // 1) Hızlı optik yol: 'still' beklemeden ilk temiz karede (~2 ms) hamleyi onayla
         val acc = accepted
         val knownBlack = blackBottom
-        if (acc != null && knownBlack != null && tracker.placement != null && !retrying) {
+        if (!forcedRead && acc != null && knownBlack != null && tracker.placement != null && !retrying) {
             val rawDiff = SquareAnalyzer.pieceDiff(acc, cur)
             val fenDiff = if (knownBlack) rawDiff.reversed() else rawDiff
             when (val fast = tracker.tryFastMove(fenDiff)) {
                 is GameTracker.Update.Position -> {
                     accepted = cur
                     processed = cur
-                    retryCount = 0
-                    retryAt = 0L
+                    retryCount = 0; retryAt = 0L; rejectStreak = 0
                     return Event.Position(fast.fen, area, knownBlack, false)
                 }
                 GameTracker.Update.Unchanged -> {
                     processed = cur
-                    retryCount = 0
-                    retryAt = 0L
+                    retryCount = 0; retryAt = 0L; rejectStreak = 0
                     return Event.Idle
                 }
-                else -> Unit // Belirsiz → ONNX ile tam okuma
+                else -> Unit // Belirsiz / terfi / animasyon → stabilite kontrolü + ONNX
             }
         }
 
+        // 2) Stabilite kontrolü (kenar-enerjili: vurgu solması still'i bozmaz)
+        val isStable = prev != null && run {
+            val pd = SquareAnalyzer.pieceDiff(prev, cur)
+            pd.diffCount.none { it >= 5 }
+        }
+        still = if (isStable) still + 1 else 0
+        if (!forcedRead && !retrying && still < requiredStill.coerceIn(1, 2)) {
+            return Event.Idle
+        }
+
+        // 3) Tam ONNX okuma
+        retryAt = 0L
         val reading = recognizer.recognize(f, area)
         processed = cur
         val rawSeen = PositionDecoder.argmax(reading.probs)
@@ -172,21 +213,22 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         val changed = accepted?.let { toFenOrder(SquareAnalyzer.changed(it, cur)) }
         val marks = toFenOrder(SquareAnalyzer.highlighted(f, area))
 
-        return when (val u = tracker.accept(probs, changed, marks, !black, retrying)) {
+        return when (val u = tracker.accept(probs, changed, marks, !black, retrying || forcedRead)) {
             is GameTracker.Update.Position -> {
-                accepted = cur; retryCount = 0; retryAt = 0L
+                accepted = cur; retryCount = 0; retryAt = 0L; rejectStreak = 0
                 Event.Position(u.fen, area, black, u.sideGuessed)
             }
             GameTracker.Update.Unchanged -> {
                 if (seen == tracker.placement) accepted = cur
-                retryCount = 0; retryAt = 0L
+                retryCount = 0; retryAt = 0L; rejectStreak = 0
                 Event.Idle
             }
             is GameTracker.Update.Rejected -> {
+                rejectStreak++
                 val delay = if (retryCount < MAX_FAST_RETRIES) FAST_RETRY_MS else SLOW_RETRY_MS
                 if (retryCount < MAX_FAST_RETRIES) retryCount++
                 retryAt = now + delay
-                Event.Rejected(u.reason)
+                Event.Rejected(u.reason, soft = rejectStreak < 2)
             }
         }
     }

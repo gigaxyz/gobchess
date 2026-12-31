@@ -9,10 +9,13 @@ object BoardLocator {
     private val OFF = floatArrayOf(0.10f, 0.90f)
     private val PROBE = intArrayOf(0, 0, 0, 4, 1, 6, 3, 2, 4, 4, 6, 1, 7, 3, 7, 6)
     private const val SMALL = 360
-    private const val SEP_SQ = 625
+    private const val SEP_SQ = 576
 
     private class Cand(val inl: Int, val sep: Float, val x: Int, val y: Int, val s: Int)
     private class Fit(val score: Float, val x: Float, val y: Float, val s: Float)
+
+    fun locateInitial(f: Frame, hint: BoardRect?): BoardRect? =
+        hint?.let { snap(f, it) ?: it.takeIf { c -> isBoard(f, c, relaxed = true) } } ?: locate(f)
 
     fun locate(f: Frame): BoardRect? {
         if (f.width < 120 || f.height < 120) return null
@@ -48,7 +51,7 @@ object BoardLocator {
                             )
                         }
                         val (inl, sep) = classify(cells)
-                        if (sep > 25f && inl >= 50) cands.add(Cand(inl, sep, x, y, s))
+                        if (sep > 24f && inl >= 50) cands.add(Cand(inl, sep, x, y, s))
                     }
                     x += 2
                 }
@@ -75,12 +78,12 @@ object BoardLocator {
         refine(f, (r.x - f.originX).toFloat(), (r.y - f.originY).toFloat(), r.size.toFloat())
             ?.let { toRect(f, it) }
 
-    fun isBoard(f: Frame, r: BoardRect): Boolean {
+    fun isBoard(f: Frame, r: BoardRect, relaxed: Boolean = false): Boolean {
         val x = r.x - f.originX
         val y = r.y - f.originY
-        if (x < -4 || y < -4 || x + r.size > f.width + 4 || y + r.size > f.height + 4) return false
+        if (x < -8 || y < -8 || x + r.size > f.width + 8 || y + r.size > f.height + 8) return false
         val (inl, sep) = classify(backgrounds(f, x.toFloat(), y.toFloat(), r.size.toFloat()))
-        return inl >= 48 && sep >= 25f
+        return if (relaxed) inl >= 36 && sep >= 18f else inl >= 48 && sep >= 24f
     }
 
     fun backgrounds(f: Frame, x: Float, y: Float, s: Float): IntArray {
@@ -109,7 +112,7 @@ object BoardLocator {
     private fun classify(cells: IntArray): Pair<Int, Float> {
         val m = classColors(cells)
         val sep = colorDist(m[0], m[1])
-        val threshSq = (sep * 0.30f) * (sep * 0.30f)
+        val threshSq = (sep * 0.32f) * (sep * 0.32f)
         var inl = 0
         for (i in 0 until 64) if (colorDistSq(cells[i], m[(i / 8 + i % 8) % 2]) < threshSq) inl++
         return inl to sep
@@ -135,7 +138,7 @@ object BoardLocator {
     private fun refine(f: Frame, x0: Float, y0: Float, s0: Float): Fit? {
         val (quickInl, quickSep) = classify(backgrounds(f, x0, y0, s0))
         if (quickInl < 36 || quickSep < 18f) return null
-        val maxSide = min(f.width, f.height) + 4
+        val maxSide = min(f.width, f.height) + 8
         var x = x0; var y = y0; var s = s0; var value = 0f
         for (inc in intArrayOf(4, 1)) {
             val r = if (inc == 4) (s / 8f * 0.35f).toInt() else 4
@@ -145,13 +148,13 @@ object BoardLocator {
                 if (ns < 64f || ns > maxSide) continue
                 var vx = -1f; var cx = x; var vy = -1f; var cy = y
                 for (dx in -r..r step inc) {
-                    if (x + dx < -2 || x + dx + ns > f.width + 2) continue
+                    if (x + dx < -6 || x + dx + ns > f.width + 6) continue
                     val v = lineScore(f, x + dx, y, ns, true)
                     if (v > vx) { vx = v; cx = x + dx }
                 }
                 if (vx < 0) continue
                 for (dy in -r..r step inc) {
-                    if (y + dy < -2 || y + dy + ns > f.height + 2) continue
+                    if (y + dy < -6 || y + dy + ns > f.height + 6) continue
                     val v = lineScore(f, y + dy, cx, ns, false)
                     if (v > vy) { vy = v; cy = y + dy }
                 }
@@ -162,7 +165,7 @@ object BoardLocator {
             x = bx; y = by; s = bs; value = bv
         }
         val (inl, sep) = classify(backgrounds(f, x, y, s))
-        if (inl < 54 || sep < 25f) return null
+        if (inl < 52 || sep < 24f) return null
         return Fit(value * (inl / 64f).pow(4), x, y, s)
     }
 

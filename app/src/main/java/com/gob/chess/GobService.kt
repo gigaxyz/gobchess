@@ -24,23 +24,27 @@ import com.gob.chess.core.PositionDecoder
 import com.gob.chess.engine.EngineLine
 import com.gob.chess.engine.Stockfish
 import com.gob.chess.ui.ArrowOverlay
+import com.gob.chess.ui.CalibrationOverlay
 import com.gob.chess.util.AppLog
 import com.gob.chess.util.BoardGeometry
 import com.gob.chess.vision.BoardDetector
+import com.gob.chess.vision.BoardLocator
 import com.gob.chess.vision.BoardRect
+import com.gob.chess.vision.Frame
 import com.gob.chess.vision.PieceRecognizer
 import com.gob.chess.vision.ScreenCapture
 import com.github.bhlangonijr.chesslib.Board
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.tanh
 
 class GobService : AccessibilityService() {
 
     companion object {
         @Volatile var instance: GobService? = null
-        private const val MIN_INTERVAL_MS = 350L   // Android 333 ms limitinin güvenli üstü
-        private const val IDLE_LEGACY_MS = 550L    // Android < 14'te ok titremesini azaltır
+        private const val MIN_INTERVAL_MS = 350L
+        private const val IDLE_LEGACY_MYTURN_MS = 750L
     }
 
     /** Yumuşak geçişli, merkez çizgili eval çubuğu. */
@@ -113,6 +117,9 @@ class GobService : AccessibilityService() {
     private var sideGuessed = false
     private var lastMyTurn = false
     private var captureFails = 0
+    private var captureInFlight = false
+    private var lastCaptureStart = 0L
+    private var loopRunnable: Runnable? = null
 
     private var bubble: View? = null
     private var title: TextView? = null
@@ -120,7 +127,8 @@ class GobService : AccessibilityService() {
     private var subtitle: TextView? = null
     private var evalBar: EvalBar? = null
     private var arrows: ArrowOverlay? = null
-    private var calibrationView: View? = null
+    private var calibrationView: CalibrationOverlay? = null
+    private var calFrame: Frame? = null
 
     @Volatile var isActive = false
         private set
@@ -134,10 +142,19 @@ class GobService : AccessibilityService() {
         engine = Stockfish(applicationInfo.nativeLibraryDir + "/libstockfish.so")
         capture = ScreenCapture(this, visionThread) { hide -> hideOverlays(hide) }
         visionThread.execute { recognizer.warmup() }
+        engine.warmup()
         instance = this
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Android < 14'te kendi sıranda ok kırpışmasın diye 750ms bekliyoruz; ekranda hareket olursa öne çek
+        if (Build.VERSION.SDK_INT >= 34) return
+        if (!isActive || calibrating || !lastMyTurn || fen == null || captureInFlight) return
+        if (SystemClock.elapsedRealtime() - lastCaptureStart >= 420L) {
+            scheduleLoop(session, 20L)
+        }
+    }
+
     override fun onInterrupt() {}
 
     override fun onDestroy() {
@@ -156,19 +173,23 @@ class GobService : AccessibilityService() {
         isActive = on
         session++
         analysisSeq++
+        loopRunnable?.let { main.removeCallbacks(it) }
+        loopRunnable = null
         main.removeCallbacksAndMessages(null)
         capture.cancel()
+        captureInFlight = false
+        calFrame = null
         if (on) {
             fen = null; boardRect = null; sideGuessed = false; lastMyTurn = false; captureFails = 0
             val saved = savedRect()
             visionThread.execute {
                 recognizer.warmup()
-                detector.reset()
-                detector.manual = saved
+                detector.setManualLocked(saved)
             }
+            engine.warmup()
             addArrows(); addBubble()
             show("Tahta aranıyor…", "", null)
-            loop(session)
+            scheduleLoop(session, 0L)
         } else {
             engine.cancel(); calibrating = false; sideGuessed = false; lastMyTurn = false
             removeView(calibrationView); calibrationView = null
@@ -177,9 +198,25 @@ class GobService : AccessibilityService() {
         }
     }
 
+    private fun scheduleLoop(s: Int, delayMs: Long) {
+        loopRunnable?.let { main.removeCallbacks(it) }
+        if (s != session || !isActive || calibrating) {
+            loopRunnable = null
+            return
+        }
+        val task = Runnable {
+            loopRunnable = null
+            loop(s)
+        }
+        loopRunnable = task
+        if (delayMs <= 0L) main.post(task) else main.postDelayed(task, delayMs)
+    }
+
     private fun loop(s: Int) {
-        if (s != session || !isActive || calibrating) return
+        if (s != session || !isActive || calibrating || captureInFlight) return
+        captureInFlight = true
         val captureStart = SystemClock.elapsedRealtime()
+        lastCaptureStart = captureStart
         val forced = when (settings.sideMode) { 1 -> false; 2 -> true; else -> null }
         val auto = settings.autoDetectBoard
         val wait = settings.stabilityLevel + 1
@@ -198,30 +235,31 @@ class GobService : AccessibilityService() {
                 error = e.message ?: e.javaClass.simpleName
             }
             main.post {
+                captureInFlight = false
                 if (s != session || calibrating) return@post
                 val elapsed = SystemClock.elapsedRealtime() - captureStart
                 if (frame == null) {
                     if (lastCode == 3) {
-                        main.postDelayed({ loop(s) }, 140L)
+                        scheduleLoop(s, 140L)
                         return@post
                     }
                     if (++captureFails >= 5) {
                         val hint = lastCode?.let { "kod $it" } ?: "izni kontrol et"
                         show("Ekran alınamıyor", hint, null)
                     }
-                    main.postDelayed({ loop(s) }, (MIN_INTERVAL_MS - elapsed).coerceAtLeast(120L))
+                    scheduleLoop(s, (MIN_INTERVAL_MS - elapsed).coerceAtLeast(120L))
                 } else if (error != null) {
                     captureFails = 0
                     show("Tanıma hatası", error, null)
-                    main.postDelayed({ loop(s) }, 2500L)
+                    scheduleLoop(s, 2500L)
                 } else {
                     captureFails = 0
                     handle(event)
                     if (isActive && event !== BoardDetector.Event.Lost) {
                         val target = if (Build.VERSION.SDK_INT < 34 && lastMyTurn && fen != null) {
-                            IDLE_LEGACY_MS
+                            IDLE_LEGACY_MYTURN_MS
                         } else MIN_INTERVAL_MS
-                        main.postDelayed({ loop(s) }, (target - elapsed).coerceAtLeast(30L))
+                        scheduleLoop(s, (target - elapsed).coerceAtLeast(30L))
                     }
                 }
             }
@@ -231,8 +269,11 @@ class GobService : AccessibilityService() {
     private fun handle(e: BoardDetector.Event) {
         when (e) {
             BoardDetector.Event.Idle -> Unit
-            BoardDetector.Event.Searching -> {
-                clearSuggestion(); show("Tahta aranıyor…", "⚙ ile elle seçebilirsin", null)
+            is BoardDetector.Event.Searching -> {
+                if (e.clearUi) {
+                    clearSuggestion()
+                    show("Tahta aranıyor…", "⚙ ile ızgarayı hizala", null)
+                }
             }
             BoardDetector.Event.Lost -> {
                 clearSuggestion(); show("Oyun bulunamadı", "Kapatılıyor…", null)
@@ -240,7 +281,11 @@ class GobService : AccessibilityService() {
                 main.postDelayed({ if (s == session && isActive) turnActive(false) }, 2500)
             }
             is BoardDetector.Event.Rejected -> {
-                clearSuggestion(); show("Okunuyor…", e.reason, null)
+                if (e.soft) {
+                    subtitle?.text = "Doğrulanıyor…"
+                } else {
+                    clearSuggestion(); show("Okunuyor…", e.reason, null)
+                }
             }
             is BoardDetector.Event.Position -> analyze(e)
         }
@@ -314,8 +359,9 @@ class GobService : AccessibilityService() {
             else -> 0.5f
         })
 
-        val colors = intArrayOf(0xFF22C55E.toInt(), 0xFF38BDF8.toInt(), 0xFFA78BFA.toInt(), 0xFFF59E0B.toInt())
-        val alphas = intArrayOf(220, 165, 130, 110)
+        val startColors = intArrayOf(0xFF4ADE80.toInt(), 0xFF38BDF8.toInt(), 0xFFA78BFA.toInt(), 0xFFFB923C.toInt())
+        val endColors = intArrayOf(0xFF16A34A.toInt(), 0xFF0284C7.toInt(), 0xFF7C3AED.toInt(), 0xFFEA580C.toInt())
+        val alphas = intArrayOf(228, 165, 130, 110)
         val shown = if (settings.showSecondaryArrows) lines.take(4) else lines.take(1)
         val r = p.rect
         val sqSize = r.size / 8f
@@ -330,9 +376,10 @@ class GobService : AccessibilityService() {
             val adx = abs(toSq[0] - fromSq[0])
             val ady = abs(toSq[1] - fromSq[1])
             val isKnight = (adx == 2 && ady == 1) || (adx == 1 && ady == 2)
-            val color = if (myTurn) colors[i] else if (i == 0) 0xFFFBBF24.toInt() else colors[i]
-            val alpha = if (myTurn) alphas[i] else if (i == 0) 190 else (alphas[i] * 0.72f).toInt()
-            ArrowOverlay.Arrow(a.x, a.y, b.x, b.y, sqSize, color, alpha, isKnight, i)
+            val sCol = if (!myTurn && i == 0) 0xFFFDE047.toInt() else startColors[i]
+            val eCol = if (!myTurn && i == 0) 0xFFF59E0B.toInt() else endColors[i]
+            val alpha = if (myTurn) alphas[i] else if (i == 0) 195 else (alphas[i] * 0.72f).toInt()
+            ArrowOverlay.Arrow(a.x, a.y, b.x, b.y, sqSize, sCol, eCol, alpha, isKnight, i)
         })
 
         val from = best.move.substring(0, 2)
@@ -354,49 +401,124 @@ class GobService : AccessibilityService() {
 
     private fun savedRect(): BoardRect? {
         if (!prefs.contains("x1")) return null
+        val dm = resources.displayMetrics
+        val sw = prefs.getInt("sw", dm.widthPixels)
+        val sh = prefs.getInt("sh", dm.heightPixels)
+        if (sw != dm.widthPixels || sh != dm.heightPixels) return null
         val x = prefs.getFloat("x1", 0f).toInt()
         val y = prefs.getFloat("y1", 0f).toInt()
         val size = prefs.getFloat("x2", 0f).toInt() - x
         return if (size >= 180) BoardRect(x, y, size) else null
     }
 
+    private fun defaultRect(): BoardRect {
+        val dm = resources.displayMetrics
+        val side = (min(dm.widthPixels, dm.heightPixels) * 0.94f).toInt().coerceAtLeast(180)
+        return BoardRect((dm.widthPixels - side) / 2, (dm.heightPixels - side) / 2, side)
+    }
+
     private fun startCalibration() {
         if (calibrating) return
         calibrating = true
         clearSuggestion()
-        main.removeCallbacksAndMessages(null)
+        loopRunnable?.let { main.removeCallbacks(it) }
+        loopRunnable = null
         capture.cancel()
-        val points = ArrayList<Pair<Float, Float>>()
-        val view = TextView(this).apply {
-            text = "Tahtanın SOL ÜST köşesine dokun"
-            textSize = 18f; gravity = Gravity.CENTER
-            setTextColor(Color.WHITE); setBackgroundColor(0x99000000.toInt())
-        }
-        view.setOnTouchListener { _, e ->
-            if (e.action == MotionEvent.ACTION_DOWN) {
-                points.add(e.rawX to e.rawY)
-                if (points.size == 1) view.text = "Şimdi SAĞ ALT köşeye dokun"
-                else finishCalibration(points)
+        captureInFlight = false
+        val s = session
+        val hint = boardRect ?: savedRect()
+        capture.capture(keepOverlaysHidden = true) { frame ->
+            val guessed = if (frame != null) BoardLocator.locateInitial(frame, hint) else null
+            main.post {
+                if (s != session || !isActive || !calibrating) return@post
+                calFrame = frame
+                showCalibrationOverlay(guessed ?: hint ?: defaultRect())
             }
-            true
         }
-        wm.addView(view, fullScreen(touchable = true)); calibrationView = view
     }
 
-    private fun finishCalibration(p: List<Pair<Float, Float>>) {
+    private fun showCalibrationOverlay(initial: BoardRect) {
+        removeView(calibrationView)
+        val overlay = CalibrationOverlay(
+            ctx = this,
+            initial = initial,
+            onAutoSnap = { current ->
+                val f = calFrame ?: return@CalibrationOverlay
+                visionThread.execute {
+                    val snapped = BoardLocator.snap(f, current) ?: BoardLocator.locate(f)
+                    main.post {
+                        if (calibrating && snapped != null) calibrationView?.setBoardRect(snapped)
+                    }
+                }
+            },
+            onResetAuto = { finishCalibrationReset() },
+            onConfirm = { r -> finishCalibration(r) },
+            onCancel = { cancelCalibration() }
+        )
+        wm.addView(overlay, fullScreen(touchable = true))
+        calibrationView = overlay
+    }
+
+    private fun finishCalibration(rect: BoardRect) {
+        val frame = calFrame
+        calFrame = null
         removeView(calibrationView); calibrationView = null; calibrating = false
-        val x = minOf(p[0].first, p[1].first); val y = minOf(p[0].second, p[1].second)
-        val w = maxOf(p[0].first, p[1].first) - x; val h = maxOf(p[0].second, p[1].second) - y
-        val size = (w + h) / 2f
-        if (size < 200 || abs(w - h) > size * 0.15f) {
-            show("Kalibrasyon başarısız", "Köşeleri daha dikkatli seç", null)
+        hideOverlays(false)
+
+        val dm = resources.displayMetrics
+        prefs.edit()
+            .putFloat("x1", rect.x.toFloat())
+            .putFloat("y1", rect.y.toFloat())
+            .putFloat("x2", (rect.x + rect.size).toFloat())
+            .putInt("sw", dm.widthPixels)
+            .putInt("sh", dm.heightPixels)
+            .apply()
+        boardRect = rect
+        show("Kalibrasyon tamam", "Tahta okunuyor…", null)
+
+        val s = session
+        if (frame != null) {
+            captureInFlight = true
+            visionThread.execute {
+                detector.setManualLocked(rect)
+                val event = runCatching {
+                    detector.forcedBlackBottom = when (settings.sideMode) { 1 -> false; 2 -> true; else -> null }
+                    detector.autoLocate = settings.autoDetectBoard
+                    detector.requiredStill = settings.stabilityLevel + 1
+                    detector.process(frame, SystemClock.elapsedRealtime())
+                }.getOrElse {
+                    AppLog.e("Kalibrasyon okuma", it)
+                    BoardDetector.Event.Idle
+                }
+                main.post {
+                    captureInFlight = false
+                    if (s == session && isActive) {
+                        handle(event)
+                        scheduleLoop(s, MIN_INTERVAL_MS)
+                    }
+                }
+            }
         } else {
-            prefs.edit().putFloat("x1", x).putFloat("y1", y).putFloat("x2", x + size).apply()
-            val rect = BoardRect(x.toInt(), y.toInt(), size.toInt())
-            visionThread.execute { detector.reset(); detector.manual = rect }
-            show("Kalibrasyon tamam", "", null)
+            visionThread.execute { detector.setManualLocked(rect) }
+            if (isActive) scheduleLoop(s, 0L)
         }
-        if (isActive) loop(session)
+    }
+
+    private fun finishCalibrationReset() {
+        calFrame = null
+        removeView(calibrationView); calibrationView = null; calibrating = false
+        hideOverlays(false)
+        prefs.edit().remove("x1").remove("y1").remove("x2").remove("sw").remove("sh").apply()
+        visionThread.execute { detector.setManualLocked(null) }
+        show("Otomatik algılama", "Tahta aranıyor…", null)
+        if (isActive) scheduleLoop(session, 0L)
+    }
+
+    private fun cancelCalibration() {
+        calFrame = null
+        removeView(calibrationView); calibrationView = null; calibrating = false
+        hideOverlays(false)
+        if (isActive) scheduleLoop(session, 0L)
     }
 
     private fun show(head: String, detail: String, evalBadge: Pair<String, Int>?) {
@@ -423,17 +545,28 @@ class GobService : AccessibilityService() {
         }
     }
 
-    private fun hideOverlays(hide: Boolean) {
+    private fun hideOverlays(hide: Boolean): Boolean {
         val v = if (hide) View.INVISIBLE else View.VISIBLE
-        arrows?.visibility = v
-        if (hide) arrows?.invalidate()
-        val b = bubble ?: return
-        val r = boardRect
-        val at = IntArray(2).also { b.getLocationOnScreen(it) }
-        val overlaps = r == null || (at[1] < r.y + r.size && at[1] + b.height > r.y &&
-            at[0] < r.x + r.size && at[0] + b.width > r.x)
-        b.visibility = if (hide && overlaps) View.INVISIBLE else View.VISIBLE
-        if (hide && overlaps) b.invalidate()
+        var changed = false
+        arrows?.let { a ->
+            if (a.visibility != v) {
+                a.visibility = v
+                if (hide) changed = true
+            }
+        }
+        val b = bubble
+        if (b != null) {
+            val r = boardRect
+            val at = IntArray(2).also { b.getLocationOnScreen(it) }
+            val overlaps = r == null || (at[1] < r.y + r.size && at[1] + b.height > r.y &&
+                at[0] < r.x + r.size && at[0] + b.width > r.x)
+            val bv = if (hide && overlaps) View.INVISIBLE else View.VISIBLE
+            if (b.visibility != bv) {
+                b.visibility = bv
+                if (hide && overlaps) changed = true
+            }
+        }
+        return changed
     }
 
     private fun removeView(v: View?) {
