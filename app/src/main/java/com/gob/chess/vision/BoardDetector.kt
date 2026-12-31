@@ -30,7 +30,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
     var manual: BoardRect? = null
     var autoLocate = true
-    var requiredStill = 2
+    var requiredStill = 1
     var forcedBlackBottom: Boolean? = null
         set(v) { if (field != v) { field = v; resetGame() } }
 
@@ -114,6 +114,30 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         val retrying = same && retryAt != 0L && now >= retryAt
         if (same && !retrying) return Event.Idle
         retryAt = 0L
+
+        // Hızlı optik yol: temiz normal hamle, alış ve rok hareketlerinde ONNX'i atla (~2 ms)
+        val acc = accepted
+        val knownBlack = blackBottom
+        if (acc != null && knownBlack != null && tracker.placement != null && !retrying) {
+            val rawDiff = SquareAnalyzer.pieceDiff(acc, cur)
+            val fenDiff = if (knownBlack) rawDiff.reversed() else rawDiff
+            when (val fast = tracker.tryFastMove(fenDiff)) {
+                is GameTracker.Update.Position -> {
+                    accepted = cur
+                    processed = cur
+                    retryCount = 0
+                    retryAt = 0L
+                    return Event.Position(fast.fen, area, knownBlack, false)
+                }
+                GameTracker.Update.Unchanged -> {
+                    processed = cur
+                    retryCount = 0
+                    retryAt = 0L
+                    return Event.Idle
+                }
+                else -> Unit // Belirsiz → ONNX ile tam okuma
+            }
+        }
 
         val reading = recognizer.recognize(f, area)
         processed = cur

@@ -1,10 +1,16 @@
 package com.gob.chess
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -26,13 +32,66 @@ import com.gob.chess.vision.PieceRecognizer
 import com.gob.chess.vision.ScreenCapture
 import com.github.bhlangonijr.chesslib.Board
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.tanh
 
 class GobService : AccessibilityService() {
 
     companion object {
         @Volatile var instance: GobService? = null
-        private const val INTERVAL_MS = 450L
+        private const val MIN_INTERVAL_MS = 350L   // Android 333 ms limitinin güvenli üstü
+        private const val IDLE_LEGACY_MS = 550L    // Android < 14'te ok titremesini azaltır
+    }
+
+    /** Yumuşak geçişli, merkez çizgili eval çubuğu. */
+    private class EvalBar(ctx: Context) : View(ctx) {
+        private var target = 0.5f
+        private var current = 0.5f
+        private val rect = RectF()
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF28313D.toInt() }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF22C55E.toInt() }
+        private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99FFFFFF.toInt() }
+        private val step = object : Runnable {
+            override fun run() {
+                val delta = target - current
+                if (abs(delta) < 0.004f) {
+                    current = target
+                    invalidate()
+                } else {
+                    current += delta * 0.24f
+                    invalidate()
+                    postOnAnimation(this)
+                }
+            }
+        }
+
+        fun setFraction(f: Float) {
+            target = f.coerceIn(0.03f, 0.97f)
+            fillPaint.color = when {
+                target >= 0.52f -> 0xFF22C55E.toInt()
+                target <= 0.48f -> 0xFFEF4444.toInt()
+                else -> 0xFF94A3B8.toInt()
+            }
+            removeCallbacks(step)
+            postOnAnimation(step)
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(step)
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(c: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val r = h / 2f
+            rect.set(0f, 0f, w, h)
+            c.drawRoundRect(rect, r, r, trackPaint)
+            rect.set(0f, 0f, (w * current).coerceAtLeast(h), h)
+            c.drawRoundRect(rect, r, r, fillPaint)
+            val cx = w / 2f
+            c.drawRect(cx - 1f, 0f, cx + 1f, h, tickPaint)
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -47,17 +106,19 @@ class GobService : AccessibilityService() {
     private val prefs by lazy { getSharedPreferences("gob", MODE_PRIVATE) }
 
     @Volatile private var session = 0
+    private var analysisSeq = 0
     private var fen: String? = null
     private var boardRect: BoardRect? = null
     private var calibrating = false
     private var sideGuessed = false
+    private var lastMyTurn = false
     private var captureFails = 0
 
     private var bubble: View? = null
     private var title: TextView? = null
+    private var evalPill: TextView? = null
     private var subtitle: TextView? = null
-    private var barOn: View? = null
-    private var barOff: View? = null
+    private var evalBar: EvalBar? = null
     private var arrows: ArrowOverlay? = null
     private var calibrationView: View? = null
 
@@ -72,6 +133,7 @@ class GobService : AccessibilityService() {
         detector = BoardDetector(recognizer, GameTracker())
         engine = Stockfish(applicationInfo.nativeLibraryDir + "/libstockfish.so")
         capture = ScreenCapture(this, visionThread) { hide -> hideOverlays(hide) }
+        visionThread.execute { recognizer.warmup() }
         instance = this
     }
 
@@ -93,17 +155,22 @@ class GobService : AccessibilityService() {
         if (on == isActive) return
         isActive = on
         session++
+        analysisSeq++
         main.removeCallbacksAndMessages(null)
         capture.cancel()
         if (on) {
-            fen = null; boardRect = null; sideGuessed = false; captureFails = 0
+            fen = null; boardRect = null; sideGuessed = false; lastMyTurn = false; captureFails = 0
             val saved = savedRect()
-            visionThread.execute { detector.reset(); detector.manual = saved }
+            visionThread.execute {
+                recognizer.warmup()
+                detector.reset()
+                detector.manual = saved
+            }
             addArrows(); addBubble()
-            show("Tahta aranıyor…", "")
+            show("Tahta aranıyor…", "", null)
             loop(session)
         } else {
-            engine.cancel(); calibrating = false; sideGuessed = false
+            engine.cancel(); calibrating = false; sideGuessed = false; lastMyTurn = false
             removeView(calibrationView); calibrationView = null
             removeView(arrows); arrows = null
             removeView(bubble); bubble = null
@@ -112,10 +179,12 @@ class GobService : AccessibilityService() {
 
     private fun loop(s: Int) {
         if (s != session || !isActive || calibrating) return
+        val captureStart = SystemClock.elapsedRealtime()
         val forced = when (settings.sideMode) { 1 -> false; 2 -> true; else -> null }
         val auto = settings.autoDetectBoard
         val wait = settings.stabilityLevel + 1
         var lastCode: Int? = null
+
         capture.capture(onFailure = { code -> lastCode = code }) { frame ->
             var event: BoardDetector.Event = BoardDetector.Event.Idle
             var error: String? = null
@@ -130,21 +199,29 @@ class GobService : AccessibilityService() {
             }
             main.post {
                 if (s != session || calibrating) return@post
+                val elapsed = SystemClock.elapsedRealtime() - captureStart
                 if (frame == null) {
+                    if (lastCode == 3) {
+                        main.postDelayed({ loop(s) }, 140L)
+                        return@post
+                    }
                     if (++captureFails >= 5) {
                         val hint = lastCode?.let { "kod $it" } ?: "izni kontrol et"
-                        show("Ekran alınamıyor", hint)
+                        show("Ekran alınamıyor", hint, null)
                     }
-                    main.postDelayed({ loop(s) }, INTERVAL_MS)
+                    main.postDelayed({ loop(s) }, (MIN_INTERVAL_MS - elapsed).coerceAtLeast(120L))
                 } else if (error != null) {
                     captureFails = 0
-                    show("Tanıma hatası", error)
-                    main.postDelayed({ loop(s) }, 3000)
+                    show("Tanıma hatası", error, null)
+                    main.postDelayed({ loop(s) }, 2500L)
                 } else {
                     captureFails = 0
                     handle(event)
                     if (isActive && event !== BoardDetector.Event.Lost) {
-                        main.postDelayed({ loop(s) }, INTERVAL_MS)
+                        val target = if (Build.VERSION.SDK_INT < 34 && lastMyTurn && fen != null) {
+                            IDLE_LEGACY_MS
+                        } else MIN_INTERVAL_MS
+                        main.postDelayed({ loop(s) }, (target - elapsed).coerceAtLeast(30L))
                     }
                 }
             }
@@ -155,22 +232,23 @@ class GobService : AccessibilityService() {
         when (e) {
             BoardDetector.Event.Idle -> Unit
             BoardDetector.Event.Searching -> {
-                clearSuggestion(); show("Tahta aranıyor…", "⚙ ile elle seçebilirsin")
+                clearSuggestion(); show("Tahta aranıyor…", "⚙ ile elle seçebilirsin", null)
             }
             BoardDetector.Event.Lost -> {
-                clearSuggestion(); show("Oyun bulunamadı", "Kapatılıyor…")
+                clearSuggestion(); show("Oyun bulunamadı", "Kapatılıyor…", null)
                 val s = session
                 main.postDelayed({ if (s == session && isActive) turnActive(false) }, 2500)
             }
             is BoardDetector.Event.Rejected -> {
-                clearSuggestion(); show("Okunuyor…", e.reason)
+                clearSuggestion(); show("Okunuyor…", e.reason, null)
             }
             is BoardDetector.Event.Position -> analyze(e)
         }
     }
 
     private fun clearSuggestion() {
-        fen = null; sideGuessed = false; engine.cancel(); arrows?.clear()
+        analysisSeq++
+        fen = null; sideGuessed = false; lastMyTurn = false; engine.cancel(); arrows?.clear()
     }
 
     private fun flipTurnNow() {
@@ -183,63 +261,95 @@ class GobService : AccessibilityService() {
     }
 
     private fun analyze(p: BoardDetector.Event.Position) {
-        clearSuggestion(); fen = p.fen; boardRect = p.rect; sideGuessed = p.sideGuessed
+        clearSuggestion()
+        val reqSeq = analysisSeq
+        fen = p.fen; boardRect = p.rect; sideGuessed = p.sideGuessed
         val board = Board().also { it.loadFromFen(p.fen) }
         val legal = board.legalMoves().map { it.toString().lowercase() }.toSet()
         if (legal.isEmpty()) {
-            show(if (board.isMated) "Mat" else "Pat", ""); return
+            show(if (board.isMated) "Mat" else "Pat", "", null); return
         }
-        show("Motor düşünüyor…", "")
+        val whiteToMove = p.fen.split(' ')[1] == "w"
+        lastMyTurn = whiteToMove != p.blackAtBottom
+        show(if (lastMyTurn) "Hesaplanıyor…" else "Rakip…", "", null)
         val s = session
-        engine.analyze(p.fen, settings.thinkTimeMs, settings.multiPv) { lines ->
-            main.post {
-                if (s != session || fen != p.fen) return@post
-                val valid = lines?.filter { it.move in legal }.orEmpty()
-                if (valid.isEmpty()) show("Motor hatası", "libstockfish.so var mı? Logu kontrol et")
-                else present(p, valid)
+        engine.analyze(
+            p.fen,
+            settings.thinkTimeMs,
+            settings.multiPv,
+            onProgress = { lines, depth ->
+                main.post {
+                    if (s != session || reqSeq != analysisSeq || fen != p.fen) return@post
+                    val valid = lines.filter { it.move in legal }
+                    if (valid.isNotEmpty()) present(p, valid, depth, isFinal = false)
+                }
+            },
+            onResult = { lines, depth ->
+                main.post {
+                    if (s != session || reqSeq != analysisSeq || fen != p.fen) return@post
+                    val valid = lines?.filter { it.move in legal }.orEmpty()
+                    if (valid.isEmpty()) show("Motor hatası", "libstockfish.so var mı? Logu kontrol et", null)
+                    else present(p, valid, depth, isFinal = true)
+                }
             }
-        }
+        )
     }
 
-    private fun present(p: BoardDetector.Event.Position, lines: List<EngineLine>) {
-        // UCI standardı: score cp/mate her zaman sırası gelen taraf lehinedir (beyaz değil)
+    private fun present(p: BoardDetector.Event.Position, lines: List<EngineLine>, depth: Int, isFinal: Boolean) {
         val whiteToMove = p.fen.split(' ')[1] == "w"
         val myTurn = whiteToMove != p.blackAtBottom
+        lastMyTurn = myTurn
         val sign = if (myTurn) 1 else -1
         val best = lines.first()
         val cp = best.cp?.times(sign)
         val mate = best.mate?.times(sign)
         val eval = when {
-            mate != null -> "M$mate"
+            mate != null -> if (mate > 0) "+M$mate" else "-M${abs(mate)}"
             cp != null -> String.format("%+.2f", cp / 100.0)
             else -> "—"
         }
-        setBar(when {
+        evalBar?.setFraction(when {
             mate != null -> if (mate > 0) 1f else 0f
-            cp != null -> (0.5 + 0.5 * tanh(cp / 380.0)).toFloat()
+            cp != null -> (0.5 + 0.5 * tanh(cp / 360.0)).toFloat()
             else -> 0.5f
         })
 
-        val colors = intArrayOf(0xFF2ECC71.toInt(), 0xFF3498DB.toInt(), 0xFF9B59B6.toInt(), 0xFFE67E22.toInt())
-        val alphas = intArrayOf(230, 160, 120, 100)
+        val colors = intArrayOf(0xFF22C55E.toInt(), 0xFF38BDF8.toInt(), 0xFFA78BFA.toInt(), 0xFFF59E0B.toInt())
+        val alphas = intArrayOf(220, 165, 130, 110)
         val shown = if (settings.showSecondaryArrows) lines.take(4) else lines.take(1)
         val r = p.rect
+        val sqSize = r.size / 8f
         fun point(square: String) = BoardGeometry.squareToScreen(
             square, r.x.toFloat(), r.y.toFloat(), r.size.toFloat(), r.size.toFloat(), p.blackAtBottom
         )
         arrows?.setArrows(shown.mapIndexed { i, line ->
-            val a = point(line.move.substring(0, 2))
-            val b = point(line.move.substring(2, 4))
-            ArrowOverlay.Arrow(a.x, a.y, b.x, b.y, if (myTurn) colors[i] else 0xFFF1C40F.toInt(), alphas[i])
+            val fromSq = line.move.substring(0, 2)
+            val toSq = line.move.substring(2, 4)
+            val a = point(fromSq)
+            val b = point(toSq)
+            val adx = abs(toSq[0] - fromSq[0])
+            val ady = abs(toSq[1] - fromSq[1])
+            val isKnight = (adx == 2 && ady == 1) || (adx == 1 && ady == 2)
+            val color = if (myTurn) colors[i] else if (i == 0) 0xFFFBBF24.toInt() else colors[i]
+            val alpha = if (myTurn) alphas[i] else if (i == 0) 190 else (alphas[i] * 0.72f).toInt()
+            ArrowOverlay.Arrow(a.x, a.y, b.x, b.y, sqSize, color, alpha, isKnight, i)
         })
 
         val from = best.move.substring(0, 2)
         val index = ('8' - from[1]) * 8 + (from[0] - 'a')
         val glyph = "♙♘♗♖♕♔♟♞♝♜♛♚".getOrNull("PNBRQKpnbrqk".indexOf(PositionDecoder.expand(p.fen)[index]))
         val promo = if (best.move.length > 4) "=" + best.move[4].uppercaseChar() else ""
-        val label = "${glyph ?: ""} $from→${best.move.substring(2, 4)}$promo"
-        val side = if (p.sideGuessed) " · sıra tahmini, yanlışsa ⇄ veya buraya dokun" else ""
-        show(if (myTurn) label else "Rakip · $label", "$eval$side")
+        val moveText = "${glyph ?: ""} $from→${best.move.substring(2, 4)}$promo"
+        val depthText = if (depth > 0) "d$depth" else ""
+        val turnTag = if (myTurn) (if (isFinal) depthText else "$depthText · …") else "Rakip · $depthText"
+        val side = if (p.sideGuessed) " · sıra yanlışsa ⇄" else ""
+        val pillTone = when {
+            mate != null -> if (mate > 0) 1 else -1
+            cp != null && cp >= 90 -> 1
+            cp != null && cp <= -90 -> -1
+            else -> 0
+        }
+        show(moveText, "$turnTag$side".trim(), eval to pillTone)
     }
 
     private fun savedRect(): BoardRect? {
@@ -278,37 +388,52 @@ class GobService : AccessibilityService() {
         val x = minOf(p[0].first, p[1].first); val y = minOf(p[0].second, p[1].second)
         val w = maxOf(p[0].first, p[1].first) - x; val h = maxOf(p[0].second, p[1].second) - y
         val size = (w + h) / 2f
-        if (size < 200 || kotlin.math.abs(w - h) > size * 0.15f) {
-            show("Kalibrasyon başarısız", "Köşeleri daha dikkatli seç")
+        if (size < 200 || abs(w - h) > size * 0.15f) {
+            show("Kalibrasyon başarısız", "Köşeleri daha dikkatli seç", null)
         } else {
             prefs.edit().putFloat("x1", x).putFloat("y1", y).putFloat("x2", x + size).apply()
             val rect = BoardRect(x.toInt(), y.toInt(), size.toInt())
             visionThread.execute { detector.reset(); detector.manual = rect }
-            show("Kalibrasyon tamam", "")
+            show("Kalibrasyon tamam", "", null)
         }
         if (isActive) loop(session)
     }
 
-    private fun show(head: String, detail: String) {
-        title?.text = head; subtitle?.text = detail
-    }
-
-    private fun setBar(fraction: Float) {
-        val f = fraction.coerceIn(0.02f, 0.98f)
-        (barOn?.layoutParams as? LinearLayout.LayoutParams)?.weight = f
-        (barOff?.layoutParams as? LinearLayout.LayoutParams)?.weight = 1f - f
-        barOn?.requestLayout()
+    private fun show(head: String, detail: String, evalBadge: Pair<String, Int>?) {
+        title?.text = head
+        subtitle?.text = detail
+        val pill = evalPill ?: return
+        if (evalBadge == null) {
+            pill.visibility = View.GONE
+        } else {
+            val dp = resources.displayMetrics.density
+            val (txt, tone) = evalBadge
+            pill.visibility = View.VISIBLE
+            pill.text = txt
+            val (bg, fg) = when {
+                tone > 0 -> 0xFF174F2E.toInt() to 0xFF7CF2A5.toInt()
+                tone < 0 -> 0xFF5D1F24.toInt() to 0xFFFFA3A8.toInt()
+                else -> 0xFF26303D.toInt() to 0xFFD2DCE8.toInt()
+            }
+            pill.setTextColor(fg)
+            pill.background = GradientDrawable().apply {
+                setColor(bg)
+                cornerRadius = 7f * dp
+            }
+        }
     }
 
     private fun hideOverlays(hide: Boolean) {
         val v = if (hide) View.INVISIBLE else View.VISIBLE
         arrows?.visibility = v
+        if (hide) arrows?.invalidate()
         val b = bubble ?: return
         val r = boardRect
         val at = IntArray(2).also { b.getLocationOnScreen(it) }
         val overlaps = r == null || (at[1] < r.y + r.size && at[1] + b.height > r.y &&
             at[0] < r.x + r.size && at[0] + b.width > r.x)
         b.visibility = if (hide && overlaps) View.INVISIBLE else View.VISIBLE
+        if (hide && overlaps) b.invalidate()
     }
 
     private fun removeView(v: View?) {
@@ -337,48 +462,52 @@ class GobService : AccessibilityService() {
     private fun addBubble() {
         val dp = resources.displayMetrics.density
         fun px(v: Int) = (v * dp).toInt()
-        fun shape(color: Int, radius: Int) = GradientDrawable().apply {
-            setColor(color); cornerRadius = radius * dp
-        }
-        fun label(value: String, size: Float, color: Int) = TextView(this).apply {
+        fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
             text = value; textSize = size; setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(px(16), px(12), px(16), px(14))
-            background = shape(0xF012161C.toInt(), 20)
+            setPadding(px(14), px(10), px(12), px(11))
+            background = GradientDrawable().apply {
+                setColor(0xEC0D1218.toInt())
+                cornerRadius = 18f * dp
+                setStroke(px(1).coerceAtLeast(1), 0xFF2B3543.toInt())
+            }
         }
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val t = label("gobchess", 19f, Color.WHITE)
-        val flip = label("⇄", 18f, 0xFFAAB4BE.toInt()).apply {
-            setPadding(px(8), 0, px(8), 0)
+        val t = label("gobchess", 17f, Color.WHITE, bold = true)
+        val pill = label("", 11.5f, 0xFFD2DCE8.toInt(), bold = true).apply {
+            setPadding(px(7), px(2), px(7), px(2))
+            visibility = View.GONE
+        }
+        val flip = label("⇄", 16f, 0xFF9FB0C2.toInt()).apply {
+            setPadding(px(7), 0, px(5), 0)
             setOnClickListener { flipTurnNow() }
         }
-        val gear = label("⚙", 19f, 0xFFAAB4BE.toInt()).apply {
-            setPadding(px(8), 0, px(10), 0)
+        val gear = label("⚙", 16f, 0xFF9FB0C2.toInt()).apply {
+            setPadding(px(5), 0, px(7), 0)
             setOnClickListener { startCalibration() }
             setOnLongClickListener {
                 startActivity(Intent(this@GobService, SettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 true
             }
         }
-        val close = label("✕", 17f, 0xFFAAB4BE.toInt()).apply { setOnClickListener { turnActive(false) } }
+        val close = label("✕", 15f, 0xFF9FB0C2.toInt()).apply { setOnClickListener { turnActive(false) } }
         head.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(pill, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = px(4) })
         head.addView(flip); head.addView(gear); head.addView(close)
 
-        val sub = label("", 12f, 0xFF8D99A6.toInt()).apply {
+        val sub = label("", 11.5f, 0xFF8B98A8.toInt()).apply {
+            setPadding(0, px(2), 0, 0)
             setOnClickListener { if (sideGuessed) flipTurnNow() }
         }
-        val bar = LinearLayout(this)
-        val on = View(this).apply { background = shape(0xFF2ECC71.toInt(), 4) }
-        val off = View(this).apply { background = shape(0xFF39424D.toInt(), 4) }
-        bar.addView(on, LinearLayout.LayoutParams(0, px(6), 0.5f))
-        bar.addView(off, LinearLayout.LayoutParams(0, px(6), 0.5f))
+        val bar = EvalBar(this)
 
-        root.addView(head, LinearLayout.LayoutParams(px(250), -2))
-        root.addView(sub, LinearLayout.LayoutParams(px(250), -2))
-        root.addView(bar, LinearLayout.LayoutParams(px(250), px(6)).apply { topMargin = px(8) })
+        root.addView(head, LinearLayout.LayoutParams(px(268), -2))
+        root.addView(sub, LinearLayout.LayoutParams(px(268), -2))
+        root.addView(bar, LinearLayout.LayoutParams(px(268), px(5)).apply { topMargin = px(7) })
 
         val lp = WindowManager.LayoutParams(
             -2, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -403,6 +532,6 @@ class GobService : AccessibilityService() {
             true
         }
         wm.addView(root, lp)
-        bubble = root; title = t; subtitle = sub; barOn = on; barOff = off
+        bubble = root; title = t; evalPill = pill; subtitle = sub; evalBar = bar
     }
 }

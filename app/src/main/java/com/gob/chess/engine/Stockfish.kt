@@ -2,6 +2,7 @@ package com.gob.chess.engine
 
 import com.gob.chess.util.AppLog
 import java.io.BufferedReader
+import java.util.SortedMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -20,7 +21,13 @@ class Stockfish(private val path: String) : AutoCloseable {
     private var reader: BufferedReader? = null
     private var lastMultiPv = -1
 
-    fun analyze(fen: String, ms: Int, multiPv: Int, onResult: (List<EngineLine>?) -> Unit) {
+    fun analyze(
+        fen: String,
+        ms: Int,
+        multiPv: Int,
+        onProgress: ((List<EngineLine>, Int) -> Unit)? = null,
+        onResult: (List<EngineLine>?, Int) -> Unit
+    ) {
         val id = generation.incrementAndGet()
         stopIo.execute {
             synchronized(writeLock) {
@@ -29,14 +36,15 @@ class Stockfish(private val path: String) : AutoCloseable {
         }
         io.execute {
             if (id != generation.get()) return@execute
+            var finalDepth = 0
             val lines = try {
-                search(id, fen, ms, multiPv)
+                search(id, fen, ms, multiPv, onProgress) { d -> finalDepth = d }
             } catch (e: Exception) {
                 AppLog.e("Stockfish", e)
                 kill()
                 null
             }
-            if (id == generation.get()) onResult(lines)
+            if (id == generation.get()) onResult(lines, finalDepth)
         }
     }
 
@@ -49,7 +57,27 @@ class Stockfish(private val path: String) : AutoCloseable {
         }
     }
 
-    private fun search(id: Int, fen: String, ms: Int, multiPv: Int): List<EngineLine> {
+    private fun buildOrdered(
+        bestMove: String?,
+        found: SortedMap<Int, EngineLine>,
+        bestDepths: Map<String, Pair<Int, EngineLine>>
+    ): List<EngineLine> {
+        val ordered = ArrayList<EngineLine>(found.size + 1)
+        if (bestMove != null) {
+            ordered.add(bestDepths[bestMove]?.second ?: EngineLine(bestMove, null, null))
+        }
+        for (l in found.values) if (ordered.none { it.move == l.move }) ordered.add(l)
+        return ordered
+    }
+
+    private fun search(
+        id: Int,
+        fen: String,
+        ms: Int,
+        multiPv: Int,
+        onProgress: ((List<EngineLine>, Int) -> Unit)?,
+        setDepth: (Int) -> Unit
+    ): List<EngineLine> {
         val p = process?.takeIf { it.isAlive } ?: start()
         if (id != generation.get()) return emptyList()
         val guard = watchdog.schedule(Runnable { p.destroyForcibly() }, ms + 8000L, TimeUnit.MILLISECONDS)
@@ -76,6 +104,9 @@ class Stockfish(private val path: String) : AutoCloseable {
             val slotDepths = HashMap<Int, Int>()
             val bestDepths = HashMap<String, Pair<Int, EngineLine>>()
             var bestMove: String? = null
+            var lastEmitMs = 0L
+            var lastEmittedMove: String? = null
+            var maxDepth = 0
 
             while (true) {
                 val line = readLine()
@@ -93,17 +124,29 @@ class Stockfish(private val path: String) : AutoCloseable {
                 if (d >= (slotDepths[i] ?: -1)) {
                     slotDepths[i] = d
                     found[i] = entry
+                    if (i == 1 && d > maxDepth) maxDepth = d
                 }
                 val prev = bestDepths[move]
                 if (prev == null || d >= prev.first) bestDepths[move] = d to entry
-            }
 
-            val ordered = ArrayList<EngineLine>()
-            if (bestMove != null) {
-                ordered.add(bestDepths[bestMove]?.second ?: EngineLine(bestMove, null, null))
+                // Canlı ara sonuç: derinlik 7'ye ulaştığı anda ilk oku hemen göster
+                if (onProgress != null && id == generation.get() && maxDepth >= 7) {
+                    val primary = found[1]?.move
+                    val nowMs = System.nanoTime() / 1_000_000L
+                    val shouldEmit = primary != null && (
+                        lastEmittedMove == null ||
+                            (primary != lastEmittedMove && nowMs - lastEmitMs >= 110L) ||
+                            nowMs - lastEmitMs >= 260L
+                        )
+                    if (shouldEmit) {
+                        lastEmittedMove = primary
+                        lastEmitMs = nowMs
+                        onProgress(buildOrdered(primary, found, bestDepths), maxDepth)
+                    }
+                }
             }
-            for (l in found.values) if (ordered.none { it.move == l.move }) ordered.add(l)
-            return ordered
+            setDepth(maxDepth)
+            return buildOrdered(bestMove, found, bestDepths)
         } finally {
             guard.cancel(false)
         }
@@ -114,17 +157,18 @@ class Stockfish(private val path: String) : AutoCloseable {
         process = p
         reader = p.inputStream.bufferedReader()
         lastMultiPv = -1
+        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 3)
         val bootGuard = watchdog.schedule(Runnable { p.destroyForcibly() }, 10_000L, TimeUnit.MILLISECONDS)
         try {
             send("uci")
             while (readLine().trim() != "uciok") Unit
-            send("setoption name Threads value 2")
+            send("setoption name Threads value $threads")
             send("setoption name Hash value 64")
             sync()
         } finally {
             bootGuard.cancel(false)
         }
-        AppLog.i("Stockfish hazır")
+        AppLog.i("Stockfish hazır (${threads}T)")
         return p
     }
 

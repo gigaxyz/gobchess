@@ -59,7 +59,7 @@ class ScreenCapture(
             }
         }
         pending = task
-        main.postDelayed(task, 80)
+        main.postDelayed(task, 50)
     }
 
     private fun safeDeliver(reqId: Int, done: (Frame?) -> Unit, frame: Frame?) {
@@ -84,7 +84,7 @@ class ScreenCapture(
         override fun onFailure(errorCode: Int) {
             if (restore) main.post { hideOverlays(false) }
             if (reqId != requestSeq.get()) return
-            AppLog.w("Ekran görüntüsü hatası: $errorCode")
+            if (errorCode != 3) AppLog.w("Ekran görüntüsü hatası: $errorCode")
             onFailure?.invoke(errorCode)
             done(null)
         }
