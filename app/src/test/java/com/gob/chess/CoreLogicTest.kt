@@ -24,7 +24,7 @@ class CoreLogicTest {
     fun trackerMaintainsContinuousMoveChainAndUndo() {
         val tracker = GameTracker()
         val init = tracker.accept(startProbs(), null, BooleanArray(64), true, true)
-        assertTrue(init is GameTracker.Update.Position)
+        assertTrue("Beklenen Position, gelen: $init", init is GameTracker.Update.Position)
         val p0 = init as GameTracker.Update.Position
         assertTrue(p0.posCmd.startsWith("position fen "))
 
@@ -44,9 +44,11 @@ class CoreLogicTest {
         val r2 = tracker.acceptMovesOnly(e5, ch2, "TPL") as GameTracker.Update.Position
         assertEquals("position startpos moves e2e4 e7e5", r2.posCmd)
 
-        val undo = tracker.accept(e4, null, BooleanArray(64), true, true) as GameTracker.Update.Position
-        assertEquals("UNDO", undo.source)
-        assertEquals("position startpos moves e2e4", undo.posCmd)
+        val undo = tracker.accept(e4, null, BooleanArray(64), true, true)
+        assertTrue("Beklenen Position (UNDO), gelen: $undo", undo is GameTracker.Update.Position)
+        val undoPos = undo as GameTracker.Update.Position
+        assertEquals("UNDO", undoPos.source)
+        assertEquals("position startpos moves e2e4", undoPos.posCmd)
     }
 
     @Test

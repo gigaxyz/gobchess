@@ -79,6 +79,27 @@ class GameTracker {
         }
     }
 
+    private fun restoreFromHistory(seen: String): Update.Position? {
+        if (seen == PositionDecoder.START) {
+            val b = Board()
+            setFreshAnchor(b)
+            return Update.Position(b.fen, positionCommand(), false, "ONNX")
+        }
+        val i = history.indexOfLast { PositionDecoder.expand(it) == seen }
+        if (i >= 0) {
+            val b = Board().also { it.loadFromFen(history[i]) }
+            val targetLen = historyMoveLen[i]
+            while (history.size > i) {
+                history.removeLast()
+                historyMoveLen.removeLast()
+            }
+            while (moveChain.size > targetLen) moveChain.removeAt(moveChain.lastIndex)
+            board = b
+            return Update.Position(b.fen, positionCommand(), false, "UNDO")
+        }
+        return null
+    }
+
     private fun sqName(i: Int) = "${'a' + (i % 8)}${'8' - (i / 8)}"
 
     /**
@@ -210,32 +231,14 @@ class GameTracker {
         if (current != null) {
             if (seen == placement) return Update.Unchanged
             val moves = PositionDecoder.decode(current, p, changed)
-            if (moves != null) {
-                if (moves.isEmpty()) return Update.Unchanged
+            if (moves != null && moves.isNotEmpty()) {
                 pushMoves(current, moves)
                 return Update.Position(current.fen, positionCommand(), false, "ONNX")
             }
-        }
-
-        if (seen == PositionDecoder.START && minP >= 0.5f) {
-            val b = Board()
-            setFreshAnchor(b)
-            return Update.Position(b.fen, positionCommand(), false, "ONNX")
-        }
-
-        if (minP >= 0.5f) {
-            val i = history.indexOfLast { PositionDecoder.expand(it) == seen }
-            if (i >= 0) {
-                val b = Board().also { it.loadFromFen(history[i]) }
-                val targetLen = historyMoveLen[i]
-                while (history.size > i) {
-                    history.removeLast()
-                    historyMoveLen.removeLast()
-                }
-                while (moveChain.size > targetLen) moveChain.removeAt(moveChain.lastIndex)
-                board = b
-                return Update.Position(b.fen, positionCommand(), false, "UNDO")
-            }
+            if (minP >= 0.5f) restoreFromHistory(seen)?.let { return it }
+            if (moves != null) return Update.Unchanged
+        } else if (minP >= 0.5f) {
+            restoreFromHistory(seen)?.let { return it }
         }
 
         val strongEnough = minP >= 0.6f ||
