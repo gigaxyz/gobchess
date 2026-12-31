@@ -26,7 +26,6 @@ class ScreenCapture(
     private var frameCb: Choreographer.FrameCallback? = null
     private var pendingTask: Runnable? = null
 
-    // visionThread üzerinde tekrar kullanılan piksel tamponları (GC baskısını ve kasmayı keser)
     private var roiBuf = IntArray(0)
     private var fullBuf = IntArray(0)
 
@@ -203,79 +202,81 @@ class ScreenCapture(
         bounds: Rect?,
         roi: BoardRect?,
         keepCopy: Boolean
-    ): Frame? = try {
-        val hb = result.hardwareBuffer
-        val sw = try {
-            val wrapped = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
-            val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-            wrapped?.recycle()
-            copy
-        } finally {
-            hb.close()
-        } ?: return null
+    ): Frame? {
+        return try {
+            val hb = result.hardwareBuffer
+            val sw = try {
+                val wrapped = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                wrapped?.recycle()
+                copy
+            } finally {
+                hb.close()
+            } ?: return null
 
-        try {
-            val originLeft = bounds?.left ?: 0
-            val originTop = bounds?.top ?: 0
-            val logicalW = bounds?.width()?.takeIf { it > 0 } ?: sw.width
-            val logicalH = bounds?.height()?.takeIf { it > 0 } ?: sw.height
-            val sx = sw.width.toFloat() / logicalW
-            val sy = sw.height.toFloat() / logicalH
+            try {
+                val originLeft = bounds?.left ?: 0
+                val originTop = bounds?.top ?: 0
+                val logicalW = bounds?.width()?.takeIf { it > 0 } ?: sw.width
+                val logicalH = bounds?.height()?.takeIf { it > 0 } ?: sw.height
+                val sx = sw.width.toFloat() / logicalW
+                val sy = sw.height.toFloat() / logicalH
 
-            // Hızlı yol: kilitli tahta karesi (+16px pay) varsa sadece o bölgeyi çıkar
-            if (roi != null && abs(sx - sy) < 0.05f) {
-                val margin = 16
-                val mx = (roi.x - margin).coerceAtLeast(originLeft)
-                val my = (roi.y - margin).coerceAtLeast(originTop)
-                val mr = (roi.x + roi.size + margin).coerceAtMost(originLeft + logicalW)
-                val mb = (roi.y + roi.size + margin).coerceAtMost(originTop + logicalH)
-                val mw = mr - mx
-                val mh = mb - my
-                val bx = ((mx - originLeft) * sx).toInt()
-                val by = ((my - originTop) * sy).toInt()
-                val bw = (mw * sx).toInt()
-                val bh = (mh * sy).toInt()
-                if (mw >= roi.size && mh >= roi.size &&
-                    bx >= 0 && by >= 0 && bw >= 64 && bh >= 64 &&
-                    bx + bw <= sw.width && by + bh <= sw.height
-                ) {
-                    if (abs(sx - 1f) < 0.01f && abs(sy - 1f) < 0.01f) {
-                        val buf = acquireBuffer(bw * bh, isRoi = true, keepCopy = keepCopy)
-                        sw.getPixels(buf, 0, bw, bx, by, bw, bh)
-                        return Frame(buf, bw, bh, originLeft + bx, originTop + by)
-                    } else {
-                        val crop = Bitmap.createBitmap(sw, bx, by, bw, bh)
-                        val scaled = Bitmap.createScaledBitmap(crop, mw, mh, true)
-                        crop.recycle()
-                        val buf = acquireBuffer(mw * mh, isRoi = true, keepCopy = keepCopy)
-                        scaled.getPixels(buf, 0, mw, 0, 0, mw, mh)
-                        scaled.recycle()
-                        return Frame(buf, mw, mh, mx, my)
+                // Hızlı yol: kilitli tahta karesi (+16px pay) varsa sadece o bölgeyi çıkar
+                if (roi != null && abs(sx - sy) < 0.05f) {
+                    val margin = 16
+                    val mx = (roi.x - margin).coerceAtLeast(originLeft)
+                    val my = (roi.y - margin).coerceAtLeast(originTop)
+                    val mr = (roi.x + roi.size + margin).coerceAtMost(originLeft + logicalW)
+                    val mb = (roi.y + roi.size + margin).coerceAtMost(originTop + logicalH)
+                    val mw = mr - mx
+                    val mh = mb - my
+                    val bx = ((mx - originLeft) * sx).toInt()
+                    val by = ((my - originTop) * sy).toInt()
+                    val bw = (mw * sx).toInt()
+                    val bh = (mh * sy).toInt()
+                    if (mw >= roi.size && mh >= roi.size &&
+                        bx >= 0 && by >= 0 && bw >= 64 && bh >= 64 &&
+                        bx + bw <= sw.width && by + bh <= sw.height
+                    ) {
+                        if (abs(sx - 1f) < 0.01f && abs(sy - 1f) < 0.01f) {
+                            val buf = acquireBuffer(bw * bh, isRoi = true, keepCopy = keepCopy)
+                            sw.getPixels(buf, 0, bw, bx, by, bw, bh)
+                            return Frame(buf, bw, bh, originLeft + bx, originTop + by)
+                        } else {
+                            val crop = Bitmap.createBitmap(sw, bx, by, bw, bh)
+                            val scaled = Bitmap.createScaledBitmap(crop, mw, mh, true)
+                            if (crop !== sw && crop !== scaled) crop.recycle()
+                            val buf = acquireBuffer(mw * mh, isRoi = true, keepCopy = keepCopy)
+                            scaled.getPixels(buf, 0, mw, 0, 0, mw, mh)
+                            if (scaled !== sw) scaled.recycle()
+                            return Frame(buf, mw, mh, mx, my)
+                        }
                     }
                 }
-            }
 
-            // Tam ekran yolu (ilk arama veya kalibrasyon)
-            var image = sw
-            var ownsScaled = false
-            if (bounds != null && bounds.width() > 0 && bounds.height() > 0 &&
-                (sw.width != bounds.width() || sw.height != bounds.height())
-            ) {
-                image = Bitmap.createScaledBitmap(sw, bounds.width(), bounds.height(), true)
-                ownsScaled = (image !== sw)
-            }
-            try {
-                val px = acquireBuffer(image.width * image.height, isRoi = false, keepCopy = keepCopy)
-                image.getPixels(px, 0, image.width, 0, 0, image.width, image.height)
-                Frame(px, image.width, image.height, originLeft, originTop)
+                // Tam ekran yolu (ilk arama veya kalibrasyon)
+                var image = sw
+                var ownsScaled = false
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0 &&
+                    (sw.width != bounds.width() || sw.height != bounds.height())
+                ) {
+                    image = Bitmap.createScaledBitmap(sw, bounds.width(), bounds.height(), true)
+                    ownsScaled = (image !== sw)
+                }
+                try {
+                    val px = acquireBuffer(image.width * image.height, isRoi = false, keepCopy = keepCopy)
+                    image.getPixels(px, 0, image.width, 0, 0, image.width, image.height)
+                    Frame(px, image.width, image.height, originLeft, originTop)
+                } finally {
+                    if (ownsScaled) image.recycle()
+                }
             } finally {
-                if (ownsScaled) image.recycle()
+                sw.recycle()
             }
-        } finally {
-            sw.recycle()
+        } catch (e: Exception) {
+            AppLog.e("Görüntü dönüştürme", e)
+            null
         }
-    } catch (e: Exception) {
-        AppLog.e("Görüntü dönüştürme", e)
-        null
     }
 }

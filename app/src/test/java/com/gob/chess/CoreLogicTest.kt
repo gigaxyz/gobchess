@@ -43,7 +43,6 @@ class CoreLogicTest {
         val r2 = tracker.acceptMovesOnly(e5, ch2, "TPL") as GameTracker.Update.Position
         assertEquals("position startpos moves e2e4 e7e5", r2.posCmd)
 
-        // Geri alma (e4'e dönüş) hamle zincirini doğru kesmeli
         val undo = tracker.accept(e4, null, BooleanArray(64), true, true) as GameTracker.Update.Position
         assertEquals("UNDO", undo.source)
         assertEquals("position startpos moves e2e4", undo.posCmd)
@@ -77,18 +76,18 @@ class CoreLogicTest {
                 val light = ((sq / 8) + (sq % 8)) % 2 == 0
                 val bg = if (light) 0xFFEEEED2.toInt() else 0xFF769656.toInt()
                 val ch = boardStr[sq]
-                val fg = when (ch) {
-                    'P' -> 0xFFF8F8F8.toInt()
-                    'p' -> 0xFF222222.toInt()
-                    'N' -> 0xFFD9C7A7.toInt()
-                    'n' -> 0xFF3E352F.toInt()
-                    'R' -> 0xFFC5D5E4.toInt()
-                    'r' -> 0xFF1D2C3A.toInt()
-                    else -> if (ch.isUpperCase()) 0xFFE6E6FA.toInt() else 0xFF2F2F3F.toInt()
-                }
+                val fg = if (ch.isUpperCase()) 0xFFFDFDFD.toInt() else 0xFF181818.toInt()
                 val base = sq * n * n
                 for (j in 0 until n) for (i in 0 until n) {
-                    val inside = ch != '.' && i in 4..9 && j in 4..9
+                    val inside = when (ch.uppercaseChar()) {
+                        'P' -> i in 4..9 && j in 4..9
+                        'N' -> i in 3..6 && j in 3..10
+                        'B' -> i in 7..10 && j in 3..10
+                        'R' -> i in 3..10 && j in 3..6
+                        'Q' -> i in 3..10 && j in 7..10
+                        'K' -> i in 3..10 && j in 3..10 && (i == 3 || i == 10 || j == 3 || j == 10)
+                        else -> false
+                    }
                     arr[base + j * n + i] = if (inside) fg else bg
                 }
             }
@@ -100,7 +99,6 @@ class CoreLogicTest {
         cache.learn(startArr, startProbs(), BooleanArray(64), blackAtBottom = false)
         assertTrue(cache.learnedCount() >= 10)
 
-        // 1. e2e4 e7e5 çift hamlesi (4 kare değişti)
         val after = PositionDecoder.START.toCharArray().apply {
             this[52] = '.'; this[36] = 'P'
             this[12] = '.'; this[28] = 'p'
