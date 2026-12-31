@@ -6,7 +6,8 @@ import com.gob.chess.vision.BoardLocator
 import com.gob.chess.vision.Frame
 import com.gob.chess.vision.SquareAnalyzer
 import com.gob.chess.vision.TemplateCache
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreLogicTest {
@@ -28,16 +29,16 @@ class CoreLogicTest {
         assertTrue(p0.posCmd.startsWith("position fen "))
 
         val e4 = startProbs().also {
-            it[52] = FloatArray(13) { i -> if (i == 0) 0.99f else 0.01f / 12f } // e2 empty
-            it[36] = FloatArray(13) { i -> if (i == 1) 0.99f else 0.01f / 12f } // e4 P
+            it[52] = FloatArray(13) { i -> if (i == 0) 0.99f else 0.01f / 12f }
+            it[36] = FloatArray(13) { i -> if (i == 1) 0.99f else 0.01f / 12f }
         }
         val ch1 = BooleanArray(64).apply { this[52] = true; this[36] = true }
         val r1 = tracker.acceptMovesOnly(e4, ch1, "TPL") as GameTracker.Update.Position
         assertEquals("position startpos moves e2e4", r1.posCmd)
 
         val e5 = e4.map { it.copyOf() }.toTypedArray().also {
-            it[12] = FloatArray(13) { i -> if (i == 0) 0.99f else 0.01f / 12f } // e7 empty
-            it[28] = FloatArray(13) { i -> if (i == 7) 0.99f else 0.01f / 12f } // e5 p
+            it[12] = FloatArray(13) { i -> if (i == 0) 0.99f else 0.01f / 12f }
+            it[28] = FloatArray(13) { i -> if (i == 7) 0.99f else 0.01f / 12f }
         }
         val ch2 = BooleanArray(64).apply { this[12] = true; this[28] = true }
         val r2 = tracker.acceptMovesOnly(e5, ch2, "TPL") as GameTracker.Update.Position
@@ -60,9 +61,8 @@ class CoreLogicTest {
                 px[y * w + x] = if ((r + c) % 2 == 0) 0xFFEEEED2.toInt() else 0xFF769656.toInt()
             }
         }
-        val found = BoardLocator.locate(Frame(px, w, h))
-        assertNotNull(found)
-        assertEquals(x0.toFloat(), found!!.x.toFloat(), 6f)
+        val found = requireNotNull(BoardLocator.locate(Frame(px, w, h)))
+        assertEquals(x0.toFloat(), found.x.toFloat(), 6f)
         assertEquals(y0.toFloat(), found.y.toFloat(), 6f)
         assertEquals(size.toFloat(), found.size.toFloat(), 6f)
     }
@@ -107,15 +107,13 @@ class CoreLogicTest {
         assertTrue(SquareAnalyzer.hasAnyDiff(startArr, afterArr))
 
         val diff = SquareAnalyzer.pieceDiff(startArr, afterArr)
-        val cls = cache.classifyChanged(afterArr, diff, PositionDecoder.START, blackAtBottom = false)
-        assertNotNull(cls)
-        assertEquals(after, PositionDecoder.argmax(cls!!))
+        val cls = requireNotNull(cache.classifyChanged(afterArr, diff, PositionDecoder.START, blackAtBottom = false))
+        assertEquals(after, PositionDecoder.argmax(cls))
 
         val tracker = GameTracker()
         tracker.accept(startProbs(), null, BooleanArray(64), true, true)
         val chMask = BooleanArray(64) { diff.diffCount[it] >= 5 }
-        val res = tracker.acceptMovesOnly(cls, chMask, "TPL") as? GameTracker.Update.Position
-        assertNotNull(res)
-        assertEquals("position startpos moves e2e4 e7e5", res!!.posCmd)
+        val res = requireNotNull(tracker.acceptMovesOnly(cls, chMask, "TPL") as? GameTracker.Update.Position)
+        assertEquals("position startpos moves e2e4 e7e5", res.posCmd)
     }
 }

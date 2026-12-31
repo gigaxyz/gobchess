@@ -30,6 +30,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("com.github.bhlangonijr:chesslib:1.3.3")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
 }
