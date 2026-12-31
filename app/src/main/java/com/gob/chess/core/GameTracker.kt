@@ -8,24 +8,82 @@ import kotlin.math.abs
 
 class GameTracker {
 
+    private companion object {
+        const val START_FULL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        const val MAX_CHAIN_MOVES = 160
+    }
+
     sealed class Update {
-        class Position(val fen: String, val sideGuessed: Boolean) : Update()
+        class Position(
+            val fen: String,
+            val posCmd: String,
+            val sideGuessed: Boolean,
+            val source: String = "ONNX"
+        ) : Update()
         object Unchanged : Update()
         class Rejected(val reason: String) : Update()
     }
 
     private var board: Board? = null
+    private var anchorFen: String? = null
+    private val moveChain = ArrayList<String>()
     private val history = ArrayDeque<String>()
+    private val historyMoveLen = ArrayDeque<Int>()
 
     val placement: String? get() = board?.let { PositionDecoder.expand(it.fen) }
 
-    fun reset() { board = null; history.clear() }
+    private fun safeLog(msg: String) {
+        try { AppLog.i(msg) } catch (_: Throwable) {}
+    }
+
+    fun reset() {
+        board = null
+        anchorFen = null
+        moveChain.clear()
+        history.clear()
+        historyMoveLen.clear()
+    }
+
+    fun positionCommand(): String {
+        val b = board ?: return ""
+        val anchor = anchorFen
+        if (anchor == null || moveChain.isEmpty()) return "position fen ${b.fen}"
+        val prefix = if (anchor == START_FULL_FEN) "startpos" else "fen $anchor"
+        return "position $prefix moves ${moveChain.joinToString(" ")}"
+    }
+
+    private fun setFreshAnchor(b: Board) {
+        board = b
+        anchorFen = b.fen
+        moveChain.clear()
+        history.clear()
+        historyMoveLen.clear()
+    }
+
+    private fun pushMoves(current: Board, moves: List<Move>) {
+        for (m in moves) {
+            history.addLast(current.fen)
+            historyMoveLen.addLast(moveChain.size)
+            current.doMove(m)
+            moveChain.add(m.toString().lowercase())
+            while (history.size > 40) {
+                history.removeFirst()
+                historyMoveLen.removeFirst()
+            }
+        }
+        if (moveChain.size > MAX_CHAIN_MOVES) {
+            anchorFen = current.fen
+            moveChain.clear()
+            history.clear()
+            historyMoveLen.clear()
+        }
+    }
 
     private fun sqName(i: Int) = "${'a' + (i % 8)}${'8' - (i / 8)}"
 
     /**
      * Kenar-enerjili hızlı optik doğrulama: temiz 2-kare hamle/alış ve 4-kare rok hareketlerini
-     * ONNX ve ekstra bekleme olmadan ilk karede (~2 ms) onaylar. Küçük hamle noktalarını yok sayar.
+     * ilk karede (~1-2 ms) onaylar. Küçük hamle noktalarını yok sayar.
      */
     fun tryFastMove(diff: SquareAnalyzer.PieceDiff): Update? {
         val current = board ?: return null
@@ -38,17 +96,14 @@ class GameTracker {
             if (d > maxDiff) maxDiff = d
             if (d >= 5) changed.add(s)
         }
-        // Sadece vurgu/renk değişimi: ONNX'e gerek yok
         if (changed.isEmpty() && maxDiff <= 3) return Update.Unchanged
 
-        // Kullanıcı taşa tıklayıp küçük legal hamle noktaları açtıysa bekleme/ONNX yapma
         val onlyDots = changed.isNotEmpty() && changed.all { s ->
             diff.occA[s] <= 0.11f && diff.occB[s] <= 0.11f &&
                 diff.edgeSumA[s] <= 10 && diff.edgeSumB[s] <= 10 &&
                 diff.diffCount[s] <= 14
         }
         if (onlyDots) return Update.Unchanged
-
         if (changed.size != 2 && changed.size != 4) return null
 
         var matchedMove: Move? = null
@@ -59,13 +114,13 @@ class GameTracker {
 
         for (m in current.legalMoves()) {
             val uci = m.toString().lowercase()
-            if (uci.length != 4) continue // Terfi → ONNX
+            if (uci.length != 4) continue
             val from = (7 - (uci[1] - '1')) * 8 + (uci[0] - 'a')
             val to = (7 - (uci[3] - '1')) * 8 + (uci[2] - 'a')
             if (from !in 0..63 || to !in 0..63) continue
             val piece = before[from]
             val isPawn = piece == 'P' || piece == 'p'
-            if (isPawn && (from % 8) != (to % 8) && before[to] == '.') continue // Geçerken alma → ONNX
+            if (isPawn && (from % 8) != (to % 8) && before[to] == '.') continue
             val isKing = piece == 'K' || piece == 'k'
             val isCastle = isKing && abs((from % 8) - (to % 8)) == 2
 
@@ -104,7 +159,6 @@ class GameTracker {
             filled = intArrayOf(matchedTo)
         }
 
-        // Fiziksel yerleşim doğrulaması (animasyon sırasında yarım kaymış taşları eler)
         for (v in vacated) {
             if (diff.edgeSumA[v] < 7 && diff.occA[v] < 0.14f) return null
             if (diff.edgeSumB[v] > 4 || diff.occB[v] > 0.10f) return null
@@ -112,21 +166,31 @@ class GameTracker {
         for (f in filled) {
             if (diff.edgeSumB[f] < 7 || diff.occB[f] < 0.13f) return null
         }
-        // Alışta hedef karede belirgin siluet/renk değişimi olmalı
         if (!matchedCastle && before[matchedTo] != '.' && diff.diffCount[matchedTo] < 10) return null
-
-        // İç gövde parlaklığı koruması (kontur hariç; beyaz↔siyah karışmasını önler)
         if (!matchedCastle &&
             diff.bodyCountA[matchedFrom] >= 8 && diff.bodyCountB[matchedTo] >= 8 &&
             abs(diff.bodyLumA[matchedFrom] - diff.bodyLumB[matchedTo]) > 105f
         ) return null
-
         if (sqs.any { diff.diffCount[it] < 5 }) return null
-        history.addLast(current.fen)
-        current.doMove(move)
-        while (history.size > 40) history.removeFirst()
-        AppLog.i("Hızlı hamle: ${move.toString().lowercase()}")
-        return Update.Position(current.fen, false)
+
+        pushMoves(current, listOf(move))
+        safeLog("Hızlı hamle: ${move.toString().lowercase()}")
+        return Update.Position(current.fen, positionCommand(), false, "FAST")
+    }
+
+    /** Şablon önbelleğinden gelen olasılıklarla yalnızca yasal 0/1/2-ply hamleleri kabul eder. */
+    fun acceptMovesOnly(
+        p: Array<FloatArray>,
+        changed: BooleanArray?,
+        source: String = "TPL"
+    ): Update? {
+        val current = board ?: return null
+        if (PositionDecoder.argmax(p) == placement) return Update.Unchanged
+        val moves = PositionDecoder.decode(current, p, changed) ?: return null
+        if (moves.isEmpty()) return Update.Unchanged
+        pushMoves(current, moves)
+        safeLog("Şablon hamle ($source): ${moves.joinToString(" ") { it.toString().lowercase() }}")
+        return Update.Position(current.fen, positionCommand(), false, source)
     }
 
     fun accept(
@@ -148,26 +212,29 @@ class GameTracker {
             val moves = PositionDecoder.decode(current, p, changed)
             if (moves != null) {
                 if (moves.isEmpty()) return Update.Unchanged
-                for (m in moves) { history.addLast(current.fen); current.doMove(m) }
-                while (history.size > 40) history.removeFirst()
-                return Update.Position(current.fen, false)
+                pushMoves(current, moves)
+                return Update.Position(current.fen, positionCommand(), false, "ONNX")
             }
         }
 
         if (seen == PositionDecoder.START && minP >= 0.5f) {
-            history.clear()
             val b = Board()
-            board = b
-            return Update.Position(b.fen, false)
+            setFreshAnchor(b)
+            return Update.Position(b.fen, positionCommand(), false, "ONNX")
         }
 
         if (minP >= 0.5f) {
             val i = history.indexOfLast { PositionDecoder.expand(it) == seen }
             if (i >= 0) {
                 val b = Board().also { it.loadFromFen(history[i]) }
-                while (history.size > i) history.removeLast()
+                val targetLen = historyMoveLen[i]
+                while (history.size > i) {
+                    history.removeLast()
+                    historyMoveLen.removeLast()
+                }
+                while (moveChain.size > targetLen) moveChain.removeAt(moveChain.lastIndex)
                 board = b
-                return Update.Position(b.fen, false)
+                return Update.Position(b.fen, positionCommand(), false, "UNDO")
             }
         }
 
@@ -175,15 +242,15 @@ class GameTracker {
             (confirmed && avgP >= 0.90f && secondMinP >= 0.60f && minP >= 0.40f)
         if (!strongEnough) {
             val detail = "düşük güven ${sqName(weakSq)}=%${(minP * 100).toInt()}"
-            AppLog.i("Red: $detail (parça='${seen[weakSq]}', ort=%${(avgP * 100).toInt()}, onay=$confirmed)")
+            safeLog("Red: $detail (parça='${seen[weakSq]}', ort=%${(avgP * 100).toInt()}, onay=$confirmed)")
             return Update.Rejected(detail)
         }
         if (current != null && !confirmed) {
-            AppLog.i("Red: açıklanamayan değişim, tekrar bakılıyor (en zayıf ${sqName(weakSq)}=%${(minP * 100).toInt()})")
+            safeLog("Red: açıklanamayan değişim (en zayıf ${sqName(weakSq)}=%${(minP * 100).toInt()})")
             return Update.Rejected("açıklanamayan değişim, tekrar bakılıyor")
         }
         if (!basicValid(seen)) {
-            AppLog.i("Red: temel satranç kuralına aykırı diziliş")
+            safeLog("Red: temel satranç kuralına aykırı diziliş")
             return Update.Rejected("geçersiz konum")
         }
 
@@ -197,18 +264,17 @@ class GameTracker {
             else -> { guessed = true; bottomIsWhite }
         }
         val fen = buildFen(seen, whiteToMove) ?: return Update.Rejected("geçersiz konum")
-        history.clear()
-        board = Board().also { it.loadFromFen(fen) }
-        return Update.Position(fen, guessed)
+        setFreshAnchor(Board().also { it.loadFromFen(fen) })
+        return Update.Position(fen, positionCommand(), guessed, "ONNX")
     }
 
-    fun flipSide(): String? {
+    fun flipSide(): Update.Position? {
         val b = board ?: return null
         val white = b.fen.split(' ')[1] == "w"
         val fen = buildFen(PositionDecoder.expand(b.fen), !white) ?: return null
-        b.loadFromFen(fen)
-        history.clear()
-        return fen
+        val flipped = Board().also { it.loadFromFen(fen) }
+        setFreshAnchor(flipped)
+        return Update.Position(fen, positionCommand(), false, "FLIP")
     }
 
     private fun fenOf(p: String, white: Boolean, castle: String): String {

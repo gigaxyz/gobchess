@@ -14,6 +14,7 @@ import com.gob.chess.util.AppLog
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 class ScreenCapture(
     private val service: AccessibilityService,
@@ -25,6 +26,10 @@ class ScreenCapture(
     private var frameCb: Choreographer.FrameCallback? = null
     private var pendingTask: Runnable? = null
 
+    // visionThread üzerinde tekrar kullanılan piksel tamponları (GC baskısını ve kasmayı keser)
+    private var roiBuf = IntArray(0)
+    private var fullBuf = IntArray(0)
+
     fun cancel() {
         requestSeq.incrementAndGet()
         frameCb?.let { Choreographer.getInstance().removeFrameCallback(it) }
@@ -34,6 +39,8 @@ class ScreenCapture(
     }
 
     fun capture(
+        roi: BoardRect? = null,
+        keepCopy: Boolean = false,
         keepOverlaysHidden: Boolean = false,
         onFailure: ((Int) -> Unit)? = null,
         done: (Frame?) -> Unit
@@ -50,7 +57,8 @@ class ScreenCapture(
                 val bounds = Rect().also { win.getBoundsInScreen(it) }
                 try {
                     service.takeScreenshotOfWindow(
-                        win.id, executor, callback(reqId, bounds, false, keepOverlaysHidden, onFailure, done)
+                        win.id, executor,
+                        callback(reqId, bounds, roi, keepCopy, false, keepOverlaysHidden, onFailure, done)
                     )
                     return
                 } catch (e: Exception) {
@@ -61,11 +69,10 @@ class ScreenCapture(
 
         val hidAny = hideOverlays(true)
         if (!hidAny) {
-            takeDisplayShot(reqId, keepOverlaysHidden, onFailure, done)
+            takeDisplayShot(reqId, roi, keepCopy, keepOverlaysHidden, onFailure, done)
             return
         }
 
-        // En az 2 VSync karesi + 34 ms bekle: oklar çekim anında ekrandan kesin temizlenmiş olur
         val startMs = SystemClock.uptimeMillis()
         var ticks = 0
         val choreo = Choreographer.getInstance()
@@ -78,9 +85,9 @@ class ScreenCapture(
                 }
                 ticks++
                 val waited = SystemClock.uptimeMillis() - startMs
-                if (ticks >= 2 && waited >= 34L) {
+                if (ticks >= 2 && waited >= 32L) {
                     frameCb = null
-                    takeDisplayShot(reqId, keepOverlaysHidden, onFailure, done)
+                    takeDisplayShot(reqId, roi, keepCopy, keepOverlaysHidden, onFailure, done)
                 } else if (ticks < 2) {
                     choreo.postFrameCallback(this)
                 } else {
@@ -91,10 +98,10 @@ class ScreenCapture(
                             if (!keepOverlaysHidden) hideOverlays(false)
                             return@Runnable
                         }
-                        takeDisplayShot(reqId, keepOverlaysHidden, onFailure, done)
+                        takeDisplayShot(reqId, roi, keepCopy, keepOverlaysHidden, onFailure, done)
                     }
                     pendingTask = task
-                    main.postDelayed(task, (34L - waited).coerceAtLeast(1L))
+                    main.postDelayed(task, (32L - waited).coerceAtLeast(1L))
                 }
             }
         }
@@ -130,13 +137,16 @@ class ScreenCapture(
 
     private fun takeDisplayShot(
         reqId: Int,
+        roi: BoardRect?,
+        keepCopy: Boolean,
         keepOverlaysHidden: Boolean,
         onFailure: ((Int) -> Unit)?,
         done: (Frame?) -> Unit
     ) {
         try {
             service.takeScreenshot(
-                Display.DEFAULT_DISPLAY, executor, callback(reqId, null, true, keepOverlaysHidden, onFailure, done)
+                Display.DEFAULT_DISPLAY, executor,
+                callback(reqId, null, roi, keepCopy, true, keepOverlaysHidden, onFailure, done)
             )
         } catch (e: Exception) {
             AppLog.e("Ekran görüntüsü", e)
@@ -152,8 +162,14 @@ class ScreenCapture(
     }
 
     private fun callback(
-        reqId: Int, bounds: Rect?, restore: Boolean, keepOverlaysHidden: Boolean,
-        onFailure: ((Int) -> Unit)?, done: (Frame?) -> Unit
+        reqId: Int,
+        bounds: Rect?,
+        roi: BoardRect?,
+        keepCopy: Boolean,
+        restore: Boolean,
+        keepOverlaysHidden: Boolean,
+        onFailure: ((Int) -> Unit)?,
+        done: (Frame?) -> Unit
     ) = object : AccessibilityService.TakeScreenshotCallback {
         override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
             if (restore && !keepOverlaysHidden) main.postAtFrontOfQueue { hideOverlays(false) }
@@ -161,7 +177,7 @@ class ScreenCapture(
                 try { result.hardwareBuffer.close() } catch (_: Exception) {}
                 return
             }
-            done(convert(result, bounds))
+            done(convert(result, bounds, roi, keepCopy))
         }
 
         override fun onFailure(errorCode: Int) {
@@ -173,29 +189,90 @@ class ScreenCapture(
         }
     }
 
-    private fun convert(result: AccessibilityService.ScreenshotResult, bounds: Rect?): Frame? = try {
+    private fun acquireBuffer(size: Int, isRoi: Boolean, keepCopy: Boolean): IntArray {
+        if (keepCopy) return IntArray(size)
+        val cur = if (isRoi) roiBuf else fullBuf
+        if (cur.size >= size) return cur
+        val fresh = IntArray(size)
+        if (isRoi) roiBuf = fresh else fullBuf = fresh
+        return fresh
+    }
+
+    private fun convert(
+        result: AccessibilityService.ScreenshotResult,
+        bounds: Rect?,
+        roi: BoardRect?,
+        keepCopy: Boolean
+    ): Frame? = try {
         val hb = result.hardwareBuffer
-        val bmp = try {
+        val sw = try {
             val wrapped = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
             val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
             wrapped?.recycle()
             copy
         } finally {
             hb.close()
-        }
-        bmp?.let { b ->
-            var image = b
-            if (bounds != null && bounds.width() > 0 && bounds.height() > 0 &&
-                (b.width != bounds.width() || b.height != bounds.height())
-            ) {
-                image = Bitmap.createScaledBitmap(b, bounds.width(), bounds.height(), true)
-                b.recycle()
+        } ?: return null
+
+        try {
+            val originLeft = bounds?.left ?: 0
+            val originTop = bounds?.top ?: 0
+            val logicalW = bounds?.width()?.takeIf { it > 0 } ?: sw.width
+            val logicalH = bounds?.height()?.takeIf { it > 0 } ?: sw.height
+            val sx = sw.width.toFloat() / logicalW
+            val sy = sw.height.toFloat() / logicalH
+
+            // Hızlı yol: kilitli tahta karesi (+16px pay) varsa sadece o bölgeyi çıkar
+            if (roi != null && abs(sx - sy) < 0.05f) {
+                val margin = 16
+                val mx = (roi.x - margin).coerceAtLeast(originLeft)
+                val my = (roi.y - margin).coerceAtLeast(originTop)
+                val mr = (roi.x + roi.size + margin).coerceAtMost(originLeft + logicalW)
+                val mb = (roi.y + roi.size + margin).coerceAtMost(originTop + logicalH)
+                val mw = mr - mx
+                val mh = mb - my
+                val bx = ((mx - originLeft) * sx).toInt()
+                val by = ((my - originTop) * sy).toInt()
+                val bw = (mw * sx).toInt()
+                val bh = (mh * sy).toInt()
+                if (mw >= roi.size && mh >= roi.size &&
+                    bx >= 0 && by >= 0 && bw >= 64 && bh >= 64 &&
+                    bx + bw <= sw.width && by + bh <= sw.height
+                ) {
+                    if (abs(sx - 1f) < 0.01f && abs(sy - 1f) < 0.01f) {
+                        val buf = acquireBuffer(bw * bh, isRoi = true, keepCopy = keepCopy)
+                        sw.getPixels(buf, 0, bw, bx, by, bw, bh)
+                        return Frame(buf, bw, bh, originLeft + bx, originTop + by)
+                    } else {
+                        val crop = Bitmap.createBitmap(sw, bx, by, bw, bh)
+                        val scaled = Bitmap.createScaledBitmap(crop, mw, mh, true)
+                        crop.recycle()
+                        val buf = acquireBuffer(mw * mh, isRoi = true, keepCopy = keepCopy)
+                        scaled.getPixels(buf, 0, mw, 0, 0, mw, mh)
+                        scaled.recycle()
+                        return Frame(buf, mw, mh, mx, my)
+                    }
+                }
             }
-            val px = IntArray(image.width * image.height)
-            image.getPixels(px, 0, image.width, 0, 0, image.width, image.height)
-            val frame = Frame(px, image.width, image.height, bounds?.left ?: 0, bounds?.top ?: 0)
-            image.recycle()
-            frame
+
+            // Tam ekran yolu (ilk arama veya kalibrasyon)
+            var image = sw
+            var ownsScaled = false
+            if (bounds != null && bounds.width() > 0 && bounds.height() > 0 &&
+                (sw.width != bounds.width() || sw.height != bounds.height())
+            ) {
+                image = Bitmap.createScaledBitmap(sw, bounds.width(), bounds.height(), true)
+                ownsScaled = (image !== sw)
+            }
+            try {
+                val px = acquireBuffer(image.width * image.height, isRoi = false, keepCopy = keepCopy)
+                image.getPixels(px, 0, image.width, 0, 0, image.width, image.height)
+                Frame(px, image.width, image.height, originLeft, originTop)
+            } finally {
+                if (ownsScaled) image.recycle()
+            }
+        } finally {
+            sw.recycle()
         }
     } catch (e: Exception) {
         AppLog.e("Görüntü dönüştürme", e)

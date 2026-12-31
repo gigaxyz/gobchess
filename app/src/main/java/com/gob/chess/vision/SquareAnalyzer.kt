@@ -3,8 +3,8 @@ package com.gob.chess.vision
 import kotlin.math.abs
 
 object SquareAnalyzer {
-    private const val N = 14
-    private const val INNER_AREA = 100f // 10x10 iç bölge (koordinat harfleri ve taç taşmaları dışı)
+    internal const val SAMPLE_N = 14
+    private const val INNER_AREA = 100f
 
     class PieceDiff(
         val diffCount: IntArray,
@@ -30,27 +30,49 @@ object SquareAnalyzer {
         )
     }
 
-    // 8 kenar-orta piksel: köşe koordinat harflerinden (a..h, 1..8) ve merkezdeki taş gövdesinden uzak
+    // 8 kenar-orta piksel: köşe koordinat harflerinden (a..h, 1..8) ve taş merkezinden uzak
     private val EDGE_IDX = intArrayOf(70, 112, 83, 125, 5, 8, 187, 190)
 
     fun sample(f: Frame, r: BoardRect): IntArray {
         val c = r.size / 8f
         val x0 = r.x - f.originX
         val y0 = r.y - f.originY
-        val out = IntArray(64 * N * N)
+        val out = IntArray(64 * SAMPLE_N * SAMPLE_N)
         var k = 0
-        for (sq in 0 until 64) for (j in 0 until N) for (i in 0 until N) {
-            val u = (i + 0.5f) / N * 0.90f + 0.05f
-            val v = (j + 0.5f) / N * 0.90f + 0.05f
+        for (sq in 0 until 64) for (j in 0 until SAMPLE_N) for (i in 0 until SAMPLE_N) {
+            val u = (i + 0.5f) / SAMPLE_N * 0.90f + 0.05f
+            val v = (j + 0.5f) / SAMPLE_N * 0.90f + 0.05f
             out[k++] = f.at((x0 + (sq % 8 + u) * c).toInt(), (y0 + (sq / 8 + v) * c).toInt())
         }
         return out
     }
 
+    /** Sıfır tahsisli hızlı fark kontrolü: idle karelerde gereksiz analizleri atlar. */
+    fun hasAnyDiff(a: IntArray, b: IntArray): Boolean {
+        val sqSize = SAMPLE_N * SAMPLE_N
+        val limit = (sqSize * 0.05f).toInt()
+        for (sq in 0 until 64) {
+            var n = 0
+            val start = sq * sqSize
+            val end = start + sqSize
+            for (k in start until end) {
+                val p = a[k]
+                val q = b[k]
+                if (abs(((p shr 16) and 255) - ((q shr 16) and 255)) > 18 ||
+                    abs(((p shr 8) and 255) - ((q shr 8) and 255)) > 18 ||
+                    abs((p and 255) - (q and 255)) > 18
+                ) {
+                    if (++n > limit) return true
+                }
+            }
+        }
+        return false
+    }
+
     fun changed(a: IntArray, b: IntArray): BooleanArray = BooleanArray(64) { sq ->
         var n = 0
-        val start = sq * N * N
-        val end = start + N * N
+        val start = sq * SAMPLE_N * SAMPLE_N
+        val end = start + SAMPLE_N * SAMPLE_N
         for (k in start until end) {
             val p = a[k]
             val q = b[k]
@@ -59,10 +81,10 @@ object SquareAnalyzer {
                 abs((p and 255) - (q and 255)) > 18
             ) n++
         }
-        n > N * N * 0.05f
+        n > SAMPLE_N * SAMPLE_N * 0.05f
     }
 
-    /** Vurgu, solma ve radyal şah çekme parlamalarını yok sayarak gerçek taş/siluet değişimini ölçer. */
+    /** Vurgu, solma ve şah çekme parlamalarını yok sayarak gerçek taş/siluet değişimini ölçer. */
     fun pieceDiff(a: IntArray, b: IntArray): PieceDiff {
         val diffCount = IntArray(64)
         val occA = FloatArray(64)
@@ -80,9 +102,9 @@ object SquareAnalyzer {
         val bgTolSq = 24 * 24
 
         for (sq in 0 until 64) {
-            val base = sq * N * N
-            val bgA = medianEdge(a, base, rBuf, gBuf, bBuf)
-            val bgB = medianEdge(b, base, rBuf, gBuf, bBuf)
+            val base = sq * SAMPLE_N * SAMPLE_N
+            val bgA = medianEdgeColor(a, base, rBuf, gBuf, bBuf)
+            val bgB = medianEdgeColor(b, base, rBuf, gBuf, bBuf)
             val bgShift = colorDist(bgA, bgB)
             val pieceTol = (24f + bgShift * 0.45f).coerceAtMost(58f)
             val pieceTolSq = (pieceTol * pieceTol).toInt()
@@ -98,13 +120,13 @@ object SquareAnalyzer {
             var bcB = 0
 
             for (j in 2..11) {
-                val row = base + j * N
+                val row = base + j * SAMPLE_N
                 for (i in 2..11) {
                     val idx = row + i
                     val p = a[idx]
                     val q = b[idx]
-                    val edgeA = localEdge(p, a[idx + 1], a[idx + N])
-                    val edgeB = localEdge(q, b[idx + 1], b[idx + N])
+                    val edgeA = localEdge(p, a[idx + 1], a[idx + SAMPLE_N])
+                    val edgeB = localEdge(q, b[idx + 1], b[idx + SAMPLE_N])
                     val dBgA = colorDistSq(p, bgA)
                     val dBgB = colorDistSq(q, bgB)
 
@@ -149,7 +171,7 @@ object SquareAnalyzer {
         return BooleanArray(64) { colorDist(cells[it], m[(it / 8 + it % 8) % 2]) > 25f }
     }
 
-    private fun medianEdge(arr: IntArray, base: Int, r: IntArray, g: IntArray, b: IntArray): Int {
+    internal fun medianEdgeColor(arr: IntArray, base: Int, r: IntArray, g: IntArray, b: IntArray): Int {
         for (k in 0 until 8) {
             val c = arr[base + EDGE_IDX[k]]
             r[k] = (c shr 16) and 255
@@ -160,7 +182,7 @@ object SquareAnalyzer {
         return (((r[3] + r[4]) / 2) shl 16) or (((g[3] + g[4]) / 2) shl 8) or ((b[3] + b[4]) / 2)
     }
 
-    private fun localEdge(p: Int, right: Int, down: Int): Int {
+    internal fun localEdge(p: Int, right: Int, down: Int): Int {
         val dr = abs(((p shr 16) and 255) - ((right shr 16) and 255))
         val dg = abs(((p shr 8) and 255) - ((right shr 8) and 255))
         val db = abs((p and 255) - (right and 255))

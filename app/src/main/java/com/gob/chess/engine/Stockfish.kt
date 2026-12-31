@@ -7,7 +7,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-data class EngineLine(val move: String, val cp: Int?, val mate: Int?)
+data class EngineLine(
+    val move: String,
+    val cp: Int?,
+    val mate: Int?,
+    val reply: String? = null
+)
 
 class Stockfish(private val path: String) : AutoCloseable {
 
@@ -16,7 +21,7 @@ class Stockfish(private val path: String) : AutoCloseable {
         val DEPTH_RX = Regex("""\bdepth (\d+)""")
         val SCORE_RX = Regex("""\bscore (cp|mate) (-?\d+)""")
         val INDEX_RX = Regex("""\bmultipv (\d+)""")
-        val PV_RX = Regex("""\spv ([a-h][1-8][a-h][1-8][qrbn]?)""")
+        val PV_RX = Regex("""\spv ([a-h][1-8][a-h][1-8][qrbn]?)(?:\s+([a-h][1-8][a-h][1-8][qrbn]?))?""")
     }
 
     private val io = Executors.newSingleThreadExecutor()
@@ -29,7 +34,6 @@ class Stockfish(private val path: String) : AutoCloseable {
     private var reader: BufferedReader? = null
     private var lastMultiPv = -1
 
-    /** Servis bağlanırken arka planda UCI el sıkışmasını tamamlar; ilk hamle beklemez. */
     fun warmup() {
         io.execute {
             try {
@@ -41,11 +45,12 @@ class Stockfish(private val path: String) : AutoCloseable {
     }
 
     fun analyze(
-        fen: String,
+        posCmd: String,
         ms: Int,
         multiPv: Int,
-        onProgress: ((List<EngineLine>, Int) -> Unit)? = null,
-        onResult: (List<EngineLine>?, Int) -> Unit
+        allowEarlyStop: Boolean = true,
+        onProgress: ((List<EngineLine>, Int, Long) -> Unit)? = null,
+        onResult: (List<EngineLine>?, Int, Long) -> Unit
     ) {
         val id = generation.incrementAndGet()
         stopIo.execute {
@@ -55,15 +60,38 @@ class Stockfish(private val path: String) : AutoCloseable {
         }
         io.execute {
             if (id != generation.get()) return@execute
+            val t0 = System.nanoTime() / 1_000_000L
             var finalDepth = 0
             val lines = try {
-                search(id, fen, ms, multiPv, onProgress) { d -> finalDepth = d }
+                search(id, posCmd, ms, multiPv, allowEarlyStop, onProgress) { d -> finalDepth = d }
             } catch (e: Exception) {
                 AppLog.e("Stockfish", e)
                 kill()
                 null
             }
-            if (id == generation.get()) onResult(lines, finalDepth)
+            val elapsed = (System.nanoTime() / 1_000_000L) - t0
+            if (id == generation.get()) onResult(lines, finalDepth, elapsed)
+        }
+    }
+
+    /** İsteğe bağlı tehdit araması: yalnızca ana arama bittikten sonra kısa sürede çağrılır. */
+    fun analyzeThreat(flippedFen: String, ms: Int, onResult: (String?) -> Unit) {
+        val id = generation.incrementAndGet()
+        stopIo.execute {
+            synchronized(writeLock) {
+                if (activeId.get() < id) sendUnlocked("stop")
+            }
+        }
+        io.execute {
+            if (id != generation.get()) return@execute
+            val move = try {
+                search(id, "position fen $flippedFen", ms, 1, allowEarlyStop = false, onProgress = null) {}
+                    .firstOrNull()?.move
+            } catch (e: Exception) {
+                AppLog.w("Tehdit analizi atlandı: ${e.message}")
+                null
+            }
+            if (id == generation.get()) onResult(move)
         }
     }
 
@@ -83,7 +111,7 @@ class Stockfish(private val path: String) : AutoCloseable {
     ): List<EngineLine> {
         val ordered = ArrayList<EngineLine>(found.size + 1)
         if (bestMove != null) {
-            ordered.add(bestDepths[bestMove]?.second ?: EngineLine(bestMove, null, null))
+            ordered.add(bestDepths[bestMove]?.second ?: EngineLine(bestMove, null, null, null))
         }
         for (l in found.values) if (ordered.none { it.move == l.move }) ordered.add(l)
         return ordered
@@ -91,10 +119,11 @@ class Stockfish(private val path: String) : AutoCloseable {
 
     private fun search(
         id: Int,
-        fen: String,
+        posCmd: String,
         ms: Int,
         multiPv: Int,
-        onProgress: ((List<EngineLine>, Int) -> Unit)?,
+        allowEarlyStop: Boolean,
+        onProgress: ((List<EngineLine>, Int, Long) -> Unit)?,
         setDepth: (Int) -> Unit
     ): List<EngineLine> {
         val p = process?.takeIf { it.isAlive } ?: start()
@@ -108,7 +137,7 @@ class Stockfish(private val path: String) : AutoCloseable {
             }
             if (id != generation.get()) return emptyList()
             val searchStartMs = System.nanoTime() / 1_000_000L
-            send("position fen $fen")
+            send(posCmd)
             synchronized(writeLock) {
                 if (id != generation.get()) return emptyList()
                 activeId.set(id)
@@ -126,6 +155,7 @@ class Stockfish(private val path: String) : AutoCloseable {
             var lastEmitMs = 0L
             var candidateMove: String? = null
             var candidateSinceMs = 0L
+            var earlyStopped = false
 
             while (true) {
                 val line = readLine()
@@ -134,12 +164,19 @@ class Stockfish(private val path: String) : AutoCloseable {
                     break
                 }
                 if (line.startsWith("info string")) continue
-                val move = PV_RX.find(line)?.groupValues?.get(1) ?: continue
+                val pvMatch = PV_RX.find(line) ?: continue
+                val move = pvMatch.groupValues[1]
+                val reply = pvMatch.groupValues.getOrNull(2)?.takeIf { it.isNotEmpty() }
                 val d = DEPTH_RX.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 val s = SCORE_RX.find(line)?.groupValues
                 val v = s?.get(2)?.toIntOrNull()
                 val i = INDEX_RX.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-                val entry = EngineLine(move, v.takeIf { s?.get(1) == "cp" }, v.takeIf { s?.get(1) == "mate" })
+                val entry = EngineLine(
+                    move,
+                    v.takeIf { s?.get(1) == "cp" },
+                    v.takeIf { s?.get(1) == "mate" },
+                    reply
+                )
 
                 if (d >= (slotDepths[i] ?: -1)) {
                     slotDepths[i] = d
@@ -149,25 +186,26 @@ class Stockfish(private val path: String) : AutoCloseable {
                 val prev = bestDepths[move]
                 if (prev == null || d >= prev.first) bestDepths[move] = d to entry
 
-                if (onProgress != null && id == generation.get() && maxDepth >= 7) {
-                    val primary = found[1] ?: continue
-                    val pDepth = slotDepths[1] ?: d
-                    val nowMs = System.nanoTime() / 1_000_000L
+                val nowMs = System.nanoTime() / 1_000_000L
+                val elapsed = nowMs - searchStartMs
+                val primary = found[1]
+                val pDepth = slotDepths[1] ?: d
 
+                if (onProgress != null && id == generation.get() && maxDepth >= 6 && primary != null) {
                     if (emittedMove == null) {
-                        val readyMulti = multiPv <= 1 || found.size >= minOf(multiPv, 2) || nowMs - searchStartMs >= 95L
+                        val readyMulti = multiPv <= 1 || found.size >= minOf(multiPv, 2) || elapsed >= 75L
                         if (readyMulti) {
                             emittedMove = primary.move
                             emittedDepth = pDepth
                             lastEmitMs = nowMs
-                            onProgress(buildOrdered(primary.move, found, bestDepths), pDepth)
+                            onProgress(buildOrdered(primary.move, found, bestDepths), pDepth, elapsed)
                         }
                     } else if (primary.move == emittedMove) {
                         candidateMove = null
-                        if (nowMs - lastEmitMs >= 260L) {
+                        if (nowMs - lastEmitMs >= 240L) {
                             emittedDepth = maxOf(emittedDepth, pDepth)
                             lastEmitMs = nowMs
-                            onProgress(buildOrdered(emittedMove, found, bestDepths), pDepth)
+                            onProgress(buildOrdered(emittedMove, found, bestDepths), pDepth, elapsed)
                         }
                     } else {
                         if (candidateMove != primary.move) {
@@ -177,13 +215,28 @@ class Stockfish(private val path: String) : AutoCloseable {
                         val oldEval = bestDepths[emittedMove]?.second
                         val bigGain = (primary.mate != null && (oldEval?.mate == null || primary.mate > oldEval.mate)) ||
                             (primary.cp != null && oldEval?.cp != null && primary.cp - oldEval.cp >= 25)
-                        val heldLong = nowMs - candidateSinceMs >= 180L && pDepth >= emittedDepth
+                        val heldLong = nowMs - candidateSinceMs >= 160L && pDepth >= emittedDepth
                         if ((pDepth >= emittedDepth + 1 && bigGain) || heldLong) {
                             emittedMove = primary.move
                             emittedDepth = pDepth
                             candidateMove = null
                             lastEmitMs = nowMs
-                            onProgress(buildOrdered(primary.move, found, bestDepths), pDepth)
+                            onProgress(buildOrdered(primary.move, found, bestDepths), pDepth, elapsed)
+                        }
+                    }
+                }
+
+                // Adaptif erken durdurma: açık mat veya büyük üstünlükte kalan süreyi boşa yakma
+                if (allowEarlyStop && !earlyStopped && maxDepth >= 9 && elapsed >= minOf(ms.toLong(), 240L) && primary != null) {
+                    val mateQuick = primary.mate != null && primary.mate in 1..6 && pDepth >= 10
+                    val clearWin = multiPv >= 2 && found.size >= 2 &&
+                        primary.cp != null && found[2]?.cp != null &&
+                        (primary.cp - (found[2]?.cp ?: 0)) >= 220 &&
+                        emittedMove == primary.move && pDepth >= 10 && pDepth >= emittedDepth + 1
+                    if (mateQuick || clearWin) {
+                        earlyStopped = true
+                        synchronized(writeLock) {
+                            if (activeId.get() == id && id == generation.get()) sendUnlocked("stop")
                         }
                     }
                 }
@@ -200,7 +253,8 @@ class Stockfish(private val path: String) : AutoCloseable {
         process = p
         reader = p.inputStream.bufferedReader()
         lastMultiPv = -1
-        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 3)
+        // 2 iş parçacığı UI, ekran çekimi ve ısınmayı koruyarak en akıcı yanıtı verir
+        val threads = 2
         val bootGuard = watchdog.schedule(Runnable { p.destroyForcibly() }, 10_000L, TimeUnit.MILLISECONDS)
         try {
             send("uci")
