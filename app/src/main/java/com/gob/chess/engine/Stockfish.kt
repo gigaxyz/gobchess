@@ -74,7 +74,6 @@ class Stockfish(private val path: String) : AutoCloseable {
         }
     }
 
-    /** İsteğe bağlı tehdit araması: yalnızca ana arama bittikten sonra kısa sürede çağrılır. */
     fun analyzeThreat(flippedFen: String, ms: Int, onResult: (String?) -> Unit) {
         val id = generation.incrementAndGet()
         stopIo.execute {
@@ -164,6 +163,9 @@ class Stockfish(private val path: String) : AutoCloseable {
                     break
                 }
                 if (line.startsWith("info string")) continue
+                // Aspiration fail-low / fail-high sınır satırlarını atla (eval sıçramasını ve yanlış erken durdurmayı önler)
+                if (line.contains(" lowerbound") || line.contains(" upperbound")) continue
+
                 val pvMatch = PV_RX.find(line) ?: continue
                 val move = pvMatch.groupValues[1]
                 val reply = pvMatch.groupValues.getOrNull(2)?.takeIf { it.isNotEmpty() }
@@ -226,12 +228,15 @@ class Stockfish(private val path: String) : AutoCloseable {
                     }
                 }
 
-                // Adaptif erken durdurma: açık mat veya büyük üstünlükte kalan süreyi boşa yakma
+                // Adaptif erken durdurma (yalnızca kesin skorlarla ve her iki hattın yeterli derinliğinde)
                 if (allowEarlyStop && !earlyStopped && maxDepth >= 9 && elapsed >= minOf(ms.toLong(), 240L) && primary != null) {
                     val mateQuick = primary.mate != null && primary.mate in 1..6 && pDepth >= 10
-                    val clearWin = multiPv >= 2 && found.size >= 2 &&
-                        primary.cp != null && found[2]?.cp != null &&
-                        (primary.cp - (found[2]?.cp ?: 0)) >= 220 &&
+                    val p2 = found[2]
+                    val d2 = slotDepths[2] ?: 0
+                    val clearWin = multiPv >= 2 && p2 != null && d2 >= 9 &&
+                        primary.mate == null && p2.mate == null &&
+                        primary.cp != null && p2.cp != null &&
+                        (primary.cp - p2.cp) >= 220 &&
                         emittedMove == primary.move && pDepth >= 10 && pDepth >= emittedDepth + 1
                     if (mateQuick || clearWin) {
                         earlyStopped = true
@@ -253,7 +258,6 @@ class Stockfish(private val path: String) : AutoCloseable {
         process = p
         reader = p.inputStream.bufferedReader()
         lastMultiPv = -1
-        // 2 iş parçacığı UI, ekran çekimi ve ısınmayı koruyarak en akıcı yanıtı verir
         val threads = 2
         val bootGuard = watchdog.schedule(Runnable { p.destroyForcibly() }, 10_000L, TimeUnit.MILLISECONDS)
         try {

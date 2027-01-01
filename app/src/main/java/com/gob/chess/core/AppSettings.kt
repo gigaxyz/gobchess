@@ -30,4 +30,24 @@ class AppSettings(context: Context) {
     var showSecondaryArrows: Boolean
         get() = prefs.getBoolean("secondary_arrows", true)
         set(v) = prefs.edit().putBoolean("secondary_arrows", v).apply()
+
+    var showExpectedReply: Boolean
+        get() = prefs.getBoolean("expected_reply", true)
+        set(v) = prefs.edit().putBoolean("expected_reply", v).apply()
+
+    var showCaptureReticle: Boolean
+        get() = prefs.getBoolean("capture_reticle", true)
+        set(v) = prefs.edit().putBoolean("capture_reticle", v).apply()
+
+    var adaptiveHalo: Boolean
+        get() = prefs.getBoolean("adaptive_halo", true)
+        set(v) = prefs.edit().putBoolean("adaptive_halo", v).apply()
+
+    var arrowOpacity: Int
+        get() = prefs.getInt("arrow_opacity", 92).coerceIn(50, 100)
+        set(v) = prefs.edit().putInt("arrow_opacity", v.coerceIn(50, 100)).apply()
+
+    var hapticFeedback: Boolean
+        get() = prefs.getBoolean("haptic_feedback", true)
+        set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
 }

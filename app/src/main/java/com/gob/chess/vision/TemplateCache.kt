@@ -3,24 +3,21 @@ package com.gob.chess.vision
 import com.gob.chess.core.PositionDecoder
 import com.gob.chess.util.AppLog
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.sqrt
 
-/**
- * Tema bazlı kendi kendini öğrenen şablon önbelleği:
- * İlk ONNX okumasından sonra taşların arka plandan arındırılmış RGB vektörlerini
- * (sınıf, kare rengi) bazında tutar. Değişen 1-6 kareyi (terfi, geçerken alma, 2-ply dahil)
- * ~0.5-2 ms içinde sınıflandırır; belirsizlikte null dönerek ONNX'e devreder.
- */
 class TemplateCache {
 
     private companion object {
-        const val DIM = 300 // 10x10 iç bölge x 3 renk kanalı (arka plan farkı)
-        const val SLOTS = 26 // 13 sınıf x 2 kare paritesi (açık/koyu)
+        const val DIM = 300
+        const val SLOTS = 26
         const val MIN_LEARN_PROB = 0.85f
-        const val MIN_COS = 0.89f
-        const val MIN_GAP = 0.06f
-        const val MIN_NORM_RATIO = 0.70f
-        const val MIN_PROB_WIN = 0.62f
+        const val MIN_COS_CLEAN = 0.87f
+        const val MIN_COS_TINTED = 0.84f
+        const val MIN_GAP_CLEAN = 0.06f
+        const val MIN_GAP_TINTED = 0.08f
+        const val MIN_NORM_RATIO = 0.62f
+        const val MIN_PROB_WIN = 0.60f
         const val SOFTMAX_SCALE = 24f
     }
 
@@ -57,8 +54,8 @@ class TemplateCache {
     ) {
         val sqStride = SquareAnalyzer.SAMPLE_N * SquareAnalyzer.SAMPLE_N
 
-        // Tema değişimi algılama: mevcut şablonlarla bariz uyuşmayan 2+ yüksek güvenli kare varsa sıfırla
         var conflicts = 0
+        var checked = 0
         for (fenSq in 0 until 64) {
             val bestCls = argmaxClass(probs[fenSq])
             if (bestCls == 0 || probs[fenSq][bestCls] < 0.90f || marks[fenSq]) continue
@@ -67,11 +64,14 @@ class TemplateCache {
             val screenSq = if (blackAtBottom) 63 - fenSq else fenSq
             val norm = extractDescriptor(screenSample, screenSq * sqStride, scratchVec)
             if (norm < 40f) continue
-            if (cosine(scratchVec, norm, prototypes[slot], norms[slot]) < 0.50f) conflicts++
+            checked++
+            if (cosine(scratchVec, norm, prototypes[slot], norms[slot]) < 0.48f) conflicts++
         }
-        if (conflicts >= 2) {
+        // Tekil bildirim/şah örtülmesinde önbelleği silme; gerçek tema değişiminde sıfırla.
+        val wipeThreshold = maxOf(4, checked / 4)
+        if (conflicts >= wipeThreshold) {
             clear()
-            safeLog("Şablon önbelleği sıfırlandı (tema değişimi: $conflicts uyuşmazlık)")
+            safeLog("Şablon önbelleği sıfırlandı (tema değişimi: $conflicts/$checked)")
         }
 
         var added = 0
@@ -79,7 +79,6 @@ class TemplateCache {
             val bestCls = argmaxClass(probs[fenSq])
             if (bestCls == 0 || probs[fenSq][bestCls] < MIN_LEARN_PROB) continue
             val slot = bestCls * 2 + parityOf(fenSq)
-            // Vurgulu kareyi yalnızca o slot henüz boşsa geçici şablon olarak kullan
             if (marks[fenSq] && counts[slot] > 0) continue
 
             val screenSq = if (blackAtBottom) 63 - fenSq else fenSq
@@ -95,7 +94,7 @@ class TemplateCache {
             } else if (!marks[fenSq]) {
                 val sim = cosine(scratchVec, norm, proto, norms[slot])
                 if (sim >= 0.78f) {
-                    val alpha = if (counts[slot] < 4) 0.35f else 0.12f
+                    val alpha = if (counts[slot] < 4) 0.32f else 0.10f
                     var sqSum = 0.0
                     for (k in 0 until DIM) {
                         val nv = proto[k] * (1f - alpha) + scratchVec[k] * alpha
@@ -110,10 +109,6 @@ class TemplateCache {
         if (added > 0) safeLog("Şablon öğrenildi: +$added (toplam ${learnedCount()}/24)")
     }
 
-    /**
-     * Sadece değişen 1..6 kareyi şablonlarla sınıflandırır. Değişmeyen kareler mevcut FEN'den
-     * yüksek güvenle alınır; en ufak şüphede null dönerek ONNX yolunu devreye alır.
-     */
     fun classifyChanged(
         screenSample: IntArray,
         fenDiff: SquareAnalyzer.PieceDiff,
@@ -139,13 +134,16 @@ class TemplateCache {
         for (fenSq in changed) {
             val edge = fenDiff.edgeSumB[fenSq]
             val occ = fenDiff.occB[fenSq]
-
             if (edge <= 4 && occ <= 0.09f) {
-                // Kesin boş kare
                 out[fenSq] = FloatArray(13) { i -> if (i == 0) 0.96f else 0.04f / 12f }
                 continue
             }
-            if (edge < 7 && occ < 0.13f) return null // Ara/animasyon durumu
+            if (edge < 7 && occ < 0.13f) return null
+
+            // Kayma (animasyon) ortasında kare kenarına taşmış taşı sınıflandırma -> sonraki kareyi bekle.
+            val cxOff = fenDiff.centroidXB[fenSq] - 6.5f
+            val cyOff = fenDiff.centroidYB[fenSq] - 6.5f
+            if (hypot(cxOff, cyOff) > 2.8f) return null
 
             val parity = parityOf(fenSq)
             var learnedOnParity = 0
@@ -155,6 +153,10 @@ class TemplateCache {
             val screenSq = if (blackAtBottom) 63 - fenSq else fenSq
             val norm = extractDescriptor(screenSample, screenSq * sqStride, scratchVec)
             if (norm < 35f) return null
+
+            val tinted = fenDiff.bgShift[fenSq] > 20f
+            val minCos = if (tinted) MIN_COS_TINTED else MIN_COS_CLEAN
+            val minGap = if (tinted) MIN_GAP_TINTED else MIN_GAP_CLEAN
 
             val scores = FloatArray(13) { -2f }
             var bestCls = -1
@@ -180,8 +182,8 @@ class TemplateCache {
                 }
             }
 
-            if (bestCls < 1 || bestCos < MIN_COS || bestRatio < MIN_NORM_RATIO) return null
-            if (secondCos > -1f && bestCos - secondCos < MIN_GAP) return null
+            if (bestCls < 1 || bestCos < minCos || bestRatio < MIN_NORM_RATIO) return null
+            if (secondCos > -1f && bestCos - secondCos < minGap) return null
 
             val row = FloatArray(13)
             var expSum = 0.0
@@ -220,9 +222,7 @@ class TemplateCache {
                 val dr = ((p shr 16) and 255) - br
                 val dg = ((p shr 8) and 255) - bgG
                 val db = (p and 255) - bb
-                out[k++] = dr
-                out[k++] = dg
-                out[k++] = db
+                out[k++] = dr; out[k++] = dg; out[k++] = db
                 sqSum += dr * dr + dg * dg + db * db
             }
         }

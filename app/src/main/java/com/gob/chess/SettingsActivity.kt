@@ -3,6 +3,7 @@ package com.gob.chess
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
@@ -27,7 +28,7 @@ class SettingsActivity : Activity() {
         }
         root.addView(TextView(this).apply {
             text = "Ayarlar"; textSize = 28f; setTextColor(Color.WHITE)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, px(24))
+            typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, px(24))
         })
 
         section(root, "Oyuncu tarafı")
@@ -42,7 +43,7 @@ class SettingsActivity : Activity() {
         root.addView(sideGroup)
 
         section(root, "Motor")
-        root.addView(label("Düşünme süresi: ${settings.thinkTimeMs} ms"))
+        root.addView(label("Düşünme süresi"))
         val seekTime = SeekBar(this).apply {
             max = 23; progress = ((settings.thinkTimeMs - 250) / 250).coerceIn(0, 23)
         }
@@ -58,7 +59,7 @@ class SettingsActivity : Activity() {
         })
         root.addView(seekTime); root.addView(timeLabel)
 
-        root.addView(label("MultiPV (kaç ok): ${settings.multiPv}"))
+        root.addView(label("MultiPV (kaç ok)"))
         val seekPv = SeekBar(this).apply { max = 3; progress = settings.multiPv - 1 }
         val pvLabel = TextView(this).apply {
             setTextColor(0xFF8B949E.toInt()); textSize = 13f; text = "${settings.multiPv} hat"
@@ -89,9 +90,34 @@ class SettingsActivity : Activity() {
         root.addView(seekStab); root.addView(stabLabel)
         switchRow(root, "Otomatik tahta bulma", settings.autoDetectBoard) { settings.autoDetectBoard = it }
 
-        section(root, "Görünüm")
+        section(root, "Görünüm & Oklar")
         switchRow(root, "İkincil okları göster (MultiPV)", settings.showSecondaryArrows) {
             settings.showSecondaryArrows = it
+        }
+        switchRow(root, "Rakibin beklenen cevabını göster", settings.showExpectedReply) {
+            settings.showExpectedReply = it
+        }
+        switchRow(root, "Alış hedef çerçevesi", settings.showCaptureReticle) {
+            settings.showCaptureReticle = it
+        }
+        switchRow(root, "Tema uyumlu ok konturu (adaptif halo)", settings.adaptiveHalo) {
+            settings.adaptiveHalo = it
+        }
+        root.addView(label("Ok opaklığı"))
+        val seekOp = SeekBar(this).apply { max = 50; progress = (settings.arrowOpacity - 50).coerceIn(0, 50) }
+        val opLabel = TextView(this).apply {
+            setTextColor(0xFF8B949E.toInt()); textSize = 13f; text = "%${settings.arrowOpacity}"
+        }
+        seekOp.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                val v = 50 + p; opLabel.text = "%$v"; if (fromUser) settings.arrowOpacity = v
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        root.addView(seekOp); root.addView(opLabel)
+        switchRow(root, "Dokunsal geri bildirim (titreşim)", settings.hapticFeedback) {
+            settings.hapticFeedback = it
         }
 
         section(root, "Geliştirici")
@@ -112,7 +138,7 @@ class SettingsActivity : Activity() {
         val dp = resources.displayMetrics.density
         parent.addView(TextView(this).apply {
             text = title; textSize = 16f; setTextColor(0xFF58A6FF.toInt())
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            typeface = Typeface.DEFAULT_BOLD
             setPadding(0, (22 * dp).toInt(), 0, (8 * dp).toInt())
         })
     }

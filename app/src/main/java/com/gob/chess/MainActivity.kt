@@ -3,6 +3,7 @@ package com.gob.chess
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
@@ -34,10 +35,10 @@ class MainActivity : Activity() {
         }
         root.addView(TextView(this).apply {
             text = "gobchess"; textSize = 36f; setTextColor(Color.WHITE)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
-            text = "v3.0 · Profesyonel satranç asistanı"; textSize = 13f
+            text = "v7.0 · Alt-piksel algılama & pro oklar"; textSize = 13f
             setTextColor(0xFF8B949E.toInt()); setPadding(0, px(4), 0, px(24))
         })
         status = TextView(this).apply {
@@ -65,9 +66,10 @@ class MainActivity : Activity() {
             text = """
                 Kullanım
                 1) Erişilebilirlik ayarlarından gobchess’i aç
-                2) BAŞLAT → balon gelir, tahta kendiliğinden bulunur
-                3) ⚙ kısa bas = elle seçim, uzun bas = ayarlar
-                4) 10 sn tahta görünmezse “Oyun bulunamadı” deyip kapanır
+                2) BAŞLAT → balon gelir, tahta alt-piksel hassasiyetle kilitlenir
+                3) ⚙ kısa bas = büyüteçli kalibrasyon + ince 1px/4px yön tuşları, uzun bas = ayarlar
+                4) Balona çift dokun = mini mod · ⚠ = rakip tehdit okunu anında aç/kapat
+                5) 10 sn tahta görünmezse “Oyun bulunamadı” deyip kapanır
             """.trimIndent()
             textSize = 12f; setTextColor(0xFF8B949E.toInt()); setPadding(0, px(28), 0, 0)
         })

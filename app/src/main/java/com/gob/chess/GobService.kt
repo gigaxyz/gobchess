@@ -3,6 +3,7 @@ package com.gob.chess
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -18,6 +19,7 @@ import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.github.bhlangonijr.chesslib.Board
 import com.gob.chess.core.AppSettings
 import com.gob.chess.core.GameTracker
 import com.gob.chess.core.PositionDecoder
@@ -33,10 +35,10 @@ import com.gob.chess.vision.BoardRect
 import com.gob.chess.vision.Frame
 import com.gob.chess.vision.PieceRecognizer
 import com.gob.chess.vision.ScreenCapture
-import com.github.bhlangonijr.chesslib.Board
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.tanh
 
 class GobService : AccessibilityService() {
@@ -115,14 +117,20 @@ class GobService : AccessibilityService() {
     private var calibrating = false
     private var sideGuessed = false
     private var lastMyTurn = false
+    private var mainSearchActive = false
+    private var threatPending = false
     private var captureFails = 0
     private var captureInFlight = false
     private var lastCaptureStart = 0L
     private var loopRunnable: Runnable? = null
 
     private var lastHapticKey: String? = null
+    private var lastPosEvent: BoardDetector.Event.Position? = null
+    private var lastLines: List<EngineLine> = emptyList()
+    private var lastExpandedBoard: String? = null
     private var lastBaseArrows: List<ArrowOverlay.Arrow> = emptyList()
     private var currentThreatArrow: ArrowOverlay.Arrow? = null
+    private var currentThreatMove: String? = null
     private var showHud = false
     private var threatMode = false
     private var miniMode = false
@@ -140,6 +148,7 @@ class GobService : AccessibilityService() {
     private var arrows: ArrowOverlay? = null
     private var calibrationView: CalibrationOverlay? = null
     private var calFrame: Frame? = null
+    private var calBitmap: Bitmap? = null
 
     @Volatile var isActive = false
         private set
@@ -174,6 +183,7 @@ class GobService : AccessibilityService() {
         if (instance === this) {
             turnActive(false)
             instance = null
+            capture.release()
             engine.close()
             visionThread.execute { recognizer.close() }
             visionThread.shutdown()
@@ -191,11 +201,13 @@ class GobService : AccessibilityService() {
         main.removeCallbacksAndMessages(null)
         capture.cancel()
         captureInFlight = false
-        calFrame = null
+        releaseCalAssets()
         if (on) {
             fen = null; boardRect = null; sideGuessed = false; lastMyTurn = false
+            mainSearchActive = false; threatPending = false
             captureFails = 0; lastHapticKey = null
-            lastBaseArrows = emptyList(); currentThreatArrow = null
+            lastPosEvent = null; lastLines = emptyList(); lastExpandedBoard = null
+            lastBaseArrows = emptyList(); currentThreatArrow = null; currentThreatMove = null
             val saved = savedRect()
             boardRect = saved
             visionThread.execute {
@@ -209,10 +221,17 @@ class GobService : AccessibilityService() {
             scheduleLoop(session, 0L)
         } else {
             engine.cancel(); calibrating = false; sideGuessed = false; lastMyTurn = false
+            mainSearchActive = false; threatPending = false
             removeView(calibrationView); calibrationView = null
             removeView(arrows); arrows = null
             removeView(bubble); bubble = null; bubbleLp = null
         }
+    }
+
+    private fun releaseCalAssets() {
+        calFrame = null
+        calBitmap?.takeIf { !it.isRecycled }?.recycle()
+        calBitmap = null
     }
 
     private fun scheduleLoop(s: Int, delayMs: Long) {
@@ -287,6 +306,7 @@ class GobService : AccessibilityService() {
     private fun handle(e: BoardDetector.Event) {
         when (e) {
             BoardDetector.Event.Idle -> Unit
+            is BoardDetector.Event.Shifted -> applyShiftedRect(e.rect)
             is BoardDetector.Event.Searching -> {
                 if (e.clearUi) {
                     clearSuggestion()
@@ -309,10 +329,31 @@ class GobService : AccessibilityService() {
         }
     }
 
+    private fun applyShiftedRect(newRect: BoardRect) {
+        boardRect = newRect
+        val prev = lastPosEvent ?: return
+        val updated = BoardDetector.Event.Position(
+            prev.fen, prev.posCmd, newRect, prev.blackAtBottom, prev.sideGuessed,
+            prev.source, prev.detectMs, newRect.rmsePx, newRect.isLightTheme
+        )
+        lastPosEvent = updated
+        if (lastLines.isNotEmpty() && lastExpandedBoard != null) {
+            val whiteToMove = updated.fen.split(' ')[1] == "w"
+            val myTurn = whiteToMove != updated.blackAtBottom
+            rebuildArrows(updated, lastLines, lastExpandedBoard!!, myTurn)
+            currentThreatMove?.let { tm ->
+                currentThreatArrow = buildThreatArrow(tm, newRect, updated.blackAtBottom)
+            }
+            redrawArrows()
+        }
+    }
+
     private fun clearSuggestion() {
         analysisSeq++
         fen = null; sideGuessed = false; lastMyTurn = false
-        lastBaseArrows = emptyList(); currentThreatArrow = null
+        mainSearchActive = false; threatPending = false
+        lastPosEvent = null; lastLines = emptyList(); lastExpandedBoard = null
+        lastBaseArrows = emptyList(); currentThreatArrow = null; currentThreatMove = null
         engine.cancel(); arrows?.clear()
     }
 
@@ -328,8 +369,9 @@ class GobService : AccessibilityService() {
     private fun analyze(p: BoardDetector.Event.Position) {
         clearSuggestion()
         val reqSeq = analysisSeq
-        fen = p.fen; boardRect = p.rect; sideGuessed = p.sideGuessed
+        fen = p.fen; boardRect = p.rect; sideGuessed = p.sideGuessed; lastPosEvent = p
         val board = Board().also { it.loadFromFen(p.fen) }
+        lastExpandedBoard = PositionDecoder.expand(p.fen)
         val legal = board.legalMoves().map { it.toString().lowercase() }.toSet()
         if (legal.isEmpty()) {
             show(if (board.isMated) "Mat" else "Pat", "", null); return
@@ -337,15 +379,15 @@ class GobService : AccessibilityService() {
         val whiteToMove = p.fen.split(' ')[1] == "w"
         lastMyTurn = whiteToMove != p.blackAtBottom
 
-        // Tek yasal hamle: motoru hiç uyandırmadan 0 ms'de anında çiz
         if (legal.size == 1) {
             present(
                 p, listOf(EngineLine(legal.first(), null, null)),
-                depth = 0, isFinal = true, searchMs = 0L, isCritical = true, board = board
+                depth = 0, isFinal = true, searchMs = 0L, isCritical = true
             )
             return
         }
 
+        mainSearchActive = true
         show(if (lastMyTurn) "Hesaplanıyor…" else "Rakip…", "", null)
         val s = session
         val multiPv = if (settings.showSecondaryArrows) maxOf(settings.multiPv, 2) else settings.multiPv
@@ -358,12 +400,13 @@ class GobService : AccessibilityService() {
                 main.post {
                     if (s != session || reqSeq != analysisSeq || fen != p.fen) return@post
                     val valid = lines.filter { it.move in legal }
-                    if (valid.isNotEmpty()) present(p, valid, depth, false, sfMs, false, board)
+                    if (valid.isNotEmpty()) present(p, valid, depth, false, sfMs, false)
                 }
             },
             onResult = { lines, depth, sfMs ->
                 main.post {
                     if (s != session || reqSeq != analysisSeq || fen != p.fen) return@post
+                    mainSearchActive = false
                     val valid = lines?.filter { it.move in legal }.orEmpty()
                     if (valid.isEmpty()) {
                         show("Motor hatası", "libstockfish.so var mı? Logu kontrol et", null)
@@ -372,13 +415,29 @@ class GobService : AccessibilityService() {
                             (valid[0].mate != null && valid[0].mate!! > 0 && valid[1].mate == null) ||
                                 (valid[0].cp != null && valid[1].cp != null && (valid[0].cp!! - valid[1].cp!!) >= 150)
                             )
-                        present(p, valid, depth, true, sfMs, isCritical, board)
-                        if (threatMode && lastMyTurn && !board.isKingAttacked) {
+                        present(p, valid, depth, true, sfMs, isCritical)
+                        if ((threatMode || threatPending) && lastMyTurn && !board.isKingAttacked) {
+                            threatPending = false
                             requestThreat(p, s, reqSeq)
                         }
                     }
                 }
             }
+        )
+    }
+
+    private fun buildThreatArrow(threatMove: String, r: BoardRect, blackAtBottom: Boolean): ArrowOverlay.Arrow? {
+        if (threatMove.length < 4) return null
+        val fSq = threatMove.substring(0, 2)
+        val tSq = threatMove.substring(2, 4)
+        val a = BoardGeometry.squareToScreen(fSq, r, blackAtBottom)
+        val b = BoardGeometry.squareToScreen(tSq, r, blackAtBottom)
+        val alpha = (200 * (settings.arrowOpacity / 100f)).roundToInt().coerceIn(80, 240)
+        return ArrowOverlay.Arrow(
+            a.x, a.y, b.x, b.y, r.sqW,
+            color = 0xFFEF4444.toInt(), endColor = 0xFFDC2626.toInt(),
+            alpha = alpha, isKnight = isKnightMove(fSq, tSq), rank = 98, dashed = true,
+            moveKey = "threat:$threatMove"
         )
     }
 
@@ -388,6 +447,7 @@ class GobService : AccessibilityService() {
         val oppSide = if (parts[1] == "w") "b" else "w"
         val flippedFen = "${parts[0]} $oppSide ${parts[2]} - 0 1"
         val oppBoard = runCatching { Board().also { it.loadFromFen(flippedFen) } }.getOrNull() ?: return
+        if (oppBoard.isKingAttacked) return
         val oppLegal = oppBoard.legalMoves().map { it.toString().lowercase() }.toSet()
         if (oppLegal.isEmpty()) return
 
@@ -395,21 +455,146 @@ class GobService : AccessibilityService() {
             main.post {
                 if (s != session || reqSeq != analysisSeq || fen != p.fen || !threatMode) return@post
                 if (threatMove != null && threatMove in oppLegal && threatMove.length >= 4) {
-                    val r = p.rect
-                    val sqSize = r.size / 8f
-                    val fSq = threatMove.substring(0, 2)
-                    val tSq = threatMove.substring(2, 4)
-                    val a = BoardGeometry.squareToScreen(fSq, r.x.toFloat(), r.y.toFloat(), r.size.toFloat(), r.size.toFloat(), p.blackAtBottom)
-                    val b = BoardGeometry.squareToScreen(tSq, r.x.toFloat(), r.y.toFloat(), r.size.toFloat(), r.size.toFloat(), p.blackAtBottom)
-                    currentThreatArrow = ArrowOverlay.Arrow(
-                        a.x, a.y, b.x, b.y, sqSize,
-                        color = 0xFFEF4444.toInt(), endColor = 0xFFDC2626.toInt(),
-                        alpha = 200, isKnight = isKnightMove(fSq, tSq), rank = 98, dashed = true
-                    )
+                    currentThreatMove = threatMove
+                    currentThreatArrow = buildThreatArrow(threatMove, p.rect, p.blackAtBottom)
                     redrawArrows()
                 }
             }
         }
+    }
+
+    private fun sqIndex(sq: String): Int = ('8' - sq[1]) * 8 + (sq[0] - 'a')
+
+    private fun isCaptureMove(expanded: String, move: String): Boolean {
+        if (move.length < 4) return false
+        val fromIdx = sqIndex(move.substring(0, 2))
+        val toIdx = sqIndex(move.substring(2, 4))
+        if (fromIdx !in 0..63 || toIdx !in 0..63) return false
+        if (expanded[toIdx] != '.') return true
+        val piece = expanded[fromIdx]
+        return (piece == 'P' || piece == 'p') && move[0] != move[2]
+    }
+
+    private fun castlingRookPair(expanded: String, move: String): Pair<String, String>? {
+        if (move.length != 4) return null
+        val piece = expanded[sqIndex(move.substring(0, 2))]
+        if (piece != 'K' && piece != 'k') return null
+        return when (move) {
+            "e1g1" -> "h1" to "f1"
+            "e1c1" -> "a1" to "d1"
+            "e8g8" -> "h8" to "f8"
+            "e8c8" -> "a8" to "d8"
+            else -> null
+        }
+    }
+
+    private fun rebuildArrows(
+        p: BoardDetector.Event.Position,
+        lines: List<EngineLine>,
+        expanded: String,
+        myTurn: Boolean
+    ) {
+        val opScale = settings.arrowOpacity / 100f
+        val startColors = intArrayOf(0xFF4ADE80.toInt(), 0xFF38BDF8.toInt(), 0xFFA78BFA.toInt(), 0xFFFB923C.toInt())
+        val endColors = intArrayOf(0xFF16A34A.toInt(), 0xFF0284C7.toInt(), 0xFF7C3AED.toInt(), 0xFFEA580C.toInt())
+        val baseAlphas = intArrayOf(232, 178, 146, 124)
+        val shown = if (settings.showSecondaryArrows) lines.take(4) else lines.take(1)
+        val r = p.rect
+        val sqSize = (r.sqW + r.sqH) * 0.5f
+        val dp = resources.displayMetrics.density
+        val sign = if (myTurn) 1 else -1
+
+        arrows?.setBoardTheme(if (settings.adaptiveHalo) p.isLightTheme else true)
+        arrows?.setCaptureReticleEnabled(settings.showCaptureReticle)
+        arrows?.setBoardBounds(r.fx, r.fy, r.right, r.bottom)
+
+        fun point(square: String) = BoardGeometry.squareToScreen(square, r, p.blackAtBottom)
+
+        val fromCounts = HashMap<String, Int>()
+        val fromSeen = HashMap<String, Int>()
+        for (l in shown) {
+            val fs = l.move.substring(0, 2)
+            fromCounts[fs] = (fromCounts[fs] ?: 0) + 1
+        }
+
+        val built = ArrayList<ArrowOverlay.Arrow>(shown.size + 2)
+        shown.forEachIndexed { i, line ->
+            val fromSq = line.move.substring(0, 2)
+            val toSq = line.move.substring(2, 4)
+            val a = point(fromSq)
+            val b = point(toSq)
+            val count = fromCounts[fromSq] ?: 1
+            val idxInGroup = fromSeen[fromSq] ?: 0
+            fromSeen[fromSq] = idxInGroup + 1
+            val lane = if (count > 1 && i > 0) {
+                val side = if (idxInGroup % 2 == 1) 1f else -1f
+                side * (sqSize * 0.115f).coerceIn(5f * dp, 12f * dp)
+            } else 0f
+
+            val badgeText = if (i > 0) {
+                val lm = line.mate?.times(sign)
+                val lc = line.cp?.times(sign)
+                when {
+                    lm != null -> if (lm > 0) "M$lm" else "-M${abs(lm)}"
+                    lc != null -> String.format("%+.1f", lc / 100.0)
+                    else -> null
+                }
+            } else null
+
+            val promoText = if (line.move.length > 4) "=${line.move[4].uppercaseChar()}" else null
+            val sCol = if (!myTurn && i == 0) 0xFFFDE047.toInt() else startColors[i]
+            val eCol = if (!myTurn && i == 0) 0xFFF59E0B.toInt() else endColors[i]
+            val rawAlpha = if (myTurn) baseAlphas[i] else if (i == 0) 198 else (baseAlphas[i] * 0.72f).toInt()
+            val alpha = (rawAlpha * opScale).roundToInt().coerceIn(75, 250)
+
+            built.add(
+                ArrowOverlay.Arrow(
+                    a.x, a.y, b.x, b.y, sqSize, sCol, eCol, alpha,
+                    isKnight = isKnightMove(fromSq, toSq), rank = i,
+                    badge = badgeText, dashed = false, laneOffset = lane,
+                    isCapture = isCaptureMove(expanded, line.move),
+                    promotionLabel = promoText,
+                    moveKey = line.move
+                )
+            )
+        }
+
+        // Rok hamlesinde yardımcı kale oku
+        val bestMove = shown.firstOrNull()?.move
+        if (bestMove != null) {
+            castlingRookPair(expanded, bestMove)?.let { (rf, rt) ->
+                val ra = point(rf)
+                val rb = point(rt)
+                val rCol = if (myTurn) 0xFF86EFAC.toInt() else 0xFFFDE68A.toInt()
+                built.add(
+                    ArrowOverlay.Arrow(
+                        ra.x, ra.y, rb.x, rb.y, sqSize,
+                        color = rCol, endColor = rCol,
+                        alpha = (155 * opScale).roundToInt().coerceIn(60, 200),
+                        isKnight = false, rank = 97, dashed = false
+                    )
+                )
+            }
+        }
+
+        // Rakibin beklenen cevabı (hayalet kesik ok)
+        val reply = lines.firstOrNull()?.reply
+        if (settings.showExpectedReply && myTurn && reply != null && reply.length >= 4) {
+            val rf = reply.substring(0, 2)
+            val rt = reply.substring(2, 4)
+            val ra = point(rf)
+            val rb = point(rt)
+            built.add(
+                ArrowOverlay.Arrow(
+                    ra.x, ra.y, rb.x, rb.y, sqSize,
+                    color = 0xFFCBD5E1.toInt(), endColor = 0xFF94A3B8.toInt(),
+                    alpha = (145 * opScale).roundToInt().coerceIn(60, 200),
+                    isKnight = isKnightMove(rf, rt), rank = 99, dashed = true
+                )
+            )
+        }
+
+        lastBaseArrows = built
     }
 
     private fun present(
@@ -418,12 +603,15 @@ class GobService : AccessibilityService() {
         depth: Int,
         isFinal: Boolean,
         searchMs: Long,
-        isCritical: Boolean,
-        board: Board
+        isCritical: Boolean
     ) {
         val whiteToMove = p.fen.split(' ')[1] == "w"
         val myTurn = whiteToMove != p.blackAtBottom
         lastMyTurn = myTurn
+        lastPosEvent = p
+        lastLines = lines
+        val expanded = lastExpandedBoard ?: PositionDecoder.expand(p.fen).also { lastExpandedBoard = it }
+
         val sign = if (myTurn) 1 else -1
         val best = lines.first()
         val cp = best.cp?.times(sign)
@@ -439,92 +627,24 @@ class GobService : AccessibilityService() {
             else -> 0.5f
         })
 
-        val startColors = intArrayOf(0xFF4ADE80.toInt(), 0xFF38BDF8.toInt(), 0xFFA78BFA.toInt(), 0xFFFB923C.toInt())
-        val endColors = intArrayOf(0xFF16A34A.toInt(), 0xFF0284C7.toInt(), 0xFF7C3AED.toInt(), 0xFFEA580C.toInt())
-        val alphas = intArrayOf(228, 170, 138, 118)
-        val shown = if (settings.showSecondaryArrows) lines.take(4) else lines.take(1)
-        val r = p.rect
-        val sqSize = r.size / 8f
-        val dp = resources.displayMetrics.density
-
-        fun point(square: String) = BoardGeometry.squareToScreen(
-            square, r.x.toFloat(), r.y.toFloat(), r.size.toFloat(), r.size.toFloat(), p.blackAtBottom
-        )
-
-        // Aynı kareden çıkan okları hafif yana kaydır (çakışmayı önle)
-        val fromCounts = HashMap<String, Int>()
-        val fromSeen = HashMap<String, Int>()
-        for (l in shown) {
-            val fs = l.move.substring(0, 2)
-            fromCounts[fs] = (fromCounts[fs] ?: 0) + 1
+        rebuildArrows(p, lines, expanded, myTurn)
+        if (!myTurn || !threatMode) {
+            currentThreatArrow = null
+            currentThreatMove = null
         }
-
-        val built = ArrayList<ArrowOverlay.Arrow>(shown.size + 1)
-        shown.forEachIndexed { i, line ->
-            val fromSq = line.move.substring(0, 2)
-            val toSq = line.move.substring(2, 4)
-            val a = point(fromSq)
-            val b = point(toSq)
-            val count = fromCounts[fromSq] ?: 1
-            val idxInGroup = fromSeen[fromSq] ?: 0
-            fromSeen[fromSq] = idxInGroup + 1
-            val lane = if (count > 1 && i > 0) {
-                val side = if (idxInGroup % 2 == 1) 1f else -1f
-                side * (sqSize * 0.11f).coerceIn(5f * dp, 12f * dp)
-            } else 0f
-
-            val badgeText = if (i > 0) {
-                val lm = line.mate?.times(sign)
-                val lc = line.cp?.times(sign)
-                when {
-                    lm != null -> if (lm > 0) "M$lm" else "-M${abs(lm)}"
-                    lc != null -> String.format("%+.1f", lc / 100.0)
-                    else -> null
-                }
-            } else null
-
-            val sCol = if (!myTurn && i == 0) 0xFFFDE047.toInt() else startColors[i]
-            val eCol = if (!myTurn && i == 0) 0xFFF59E0B.toInt() else endColors[i]
-            val alpha = if (myTurn) alphas[i] else if (i == 0) 195 else (alphas[i] * 0.72f).toInt()
-            built.add(
-                ArrowOverlay.Arrow(
-                    a.x, a.y, b.x, b.y, sqSize, sCol, eCol, alpha,
-                    isKnight = isKnightMove(fromSq, toSq), rank = i,
-                    badge = badgeText, dashed = false, laneOffset = lane
-                )
-            )
-        }
-
-        // Rakibin beklenen cevabı (hayalet kesik ok)
-        val reply = best.reply
-        if (myTurn && reply != null && reply.length >= 4) {
-            val rf = reply.substring(0, 2)
-            val rt = reply.substring(2, 4)
-            val ra = point(rf)
-            val rb = point(rt)
-            built.add(
-                ArrowOverlay.Arrow(
-                    ra.x, ra.y, rb.x, rb.y, sqSize,
-                    color = 0xFFCBD5E1.toInt(), endColor = 0xFF94A3B8.toInt(),
-                    alpha = 140, isKnight = isKnightMove(rf, rt), rank = 99, dashed = true
-                )
-            )
-        }
-
-        lastBaseArrows = built
-        if (!myTurn || !threatMode) currentThreatArrow = null
         redrawArrows()
 
         val from = best.move.substring(0, 2)
-        val index = ('8' - from[1]) * 8 + (from[0] - 'a')
-        val glyph = "♙♘♗♖♕♔♟♞♝♜♛♚".getOrNull("PNBRQKpnbrqk".indexOf(PositionDecoder.expand(p.fen)[index]))
+        val index = sqIndex(from)
+        val glyph = "♙♘♗♖♕♔♟♞♝♜♛♚".getOrNull("PNBRQKpnbrqk".indexOf(expanded[index]))
         val promo = if (best.move.length > 4) "=" + best.move[4].uppercaseChar() else ""
+        val capMark = if (isCaptureMove(expanded, best.move)) "×" else "→"
         val bang = if (isCritical) " !" else ""
-        val moveText = "${glyph ?: ""} $from→${best.move.substring(2, 4)}$promo$bang"
+        val moveText = "${glyph ?: ""} $from$capMark${best.move.substring(2, 4)}$promo$bang"
 
         val subText = if (showHud) {
             val sfTag = if (depth > 0) "d$depth ${searchMs}ms" else "0ms"
-            "${p.source} ${p.detectMs}ms · SF $sfTag"
+            "${p.source} ${p.detectMs}ms · ±${"%.1f".format(p.rmsePx)}px · SF $sfTag"
         } else {
             val depthText = if (depth > 0) "d$depth" else "tek"
             val turnTag = if (myTurn) (if (isFinal) depthText else "$depthText · …") else "Rakip · $depthText"
@@ -540,9 +660,8 @@ class GobService : AccessibilityService() {
         }
         show(moveText, subText, eval to pillTone)
 
-        // Hafif dokunsal geri bildirim (yeni hamlede tek tik, zorunlu matta güçlü tik)
         val hKey = "${p.fen}:${best.move}"
-        if (myTurn && hKey != lastHapticKey) {
+        if (settings.hapticFeedback && myTurn && hKey != lastHapticKey) {
             lastHapticKey = hKey
             val code = if (mate != null && mate > 0) HapticFeedbackConstants.VIRTUAL_KEY else HapticFeedbackConstants.CLOCK_TICK
             bubble?.performHapticFeedback(code)
@@ -573,16 +692,22 @@ class GobService : AccessibilityService() {
         val sw = prefs.getInt("sw", dm.widthPixels)
         val sh = prefs.getInt("sh", dm.heightPixels)
         if (sw != dm.widthPixels || sh != dm.heightPixels) return null
-        val x = prefs.getFloat("x1", 0f).toInt()
-        val y = prefs.getFloat("y1", 0f).toInt()
-        val size = prefs.getFloat("x2", 0f).toInt() - x
-        return if (size >= 180) BoardRect(x, y, size) else null
+        val fx = prefs.getFloat("fx", prefs.getFloat("x1", 0f))
+        val fy = prefs.getFloat("fy", prefs.getFloat("y1", 0f))
+        val fw = prefs.getFloat("fw", prefs.getFloat("x2", 0f) - fx)
+        val fh = prefs.getFloat("fh", fw)
+        val size = ((fw + fh) * 0.5f).roundToInt()
+        return if (size >= 180) {
+            BoardRect(fx.roundToInt(), fy.roundToInt(), size, fx, fy, fw, fh)
+        } else null
     }
 
     private fun defaultRect(): BoardRect {
         val dm = resources.displayMetrics
         val side = (min(dm.widthPixels, dm.heightPixels) * 0.94f).toInt().coerceAtLeast(180)
-        return BoardRect((dm.widthPixels - side) / 2, (dm.heightPixels - side) / 2, side)
+        val x = (dm.widthPixels - side) / 2
+        val y = (dm.heightPixels - side) / 2
+        return BoardRect(x, y, side, x.toFloat(), y.toFloat(), side.toFloat(), side.toFloat())
     }
 
     private fun autoParkBubble(rect: BoardRect) {
@@ -595,10 +720,11 @@ class GobService : AccessibilityService() {
         val gap = (10 * dp).toInt()
         val topSafe = (32 * dp).toInt()
 
-        val targetX = (rect.x + (rect.size - bw) / 2).coerceIn((8 * dp).toInt(), (dm.widthPixels - bw - (8 * dp).toInt()).coerceAtLeast(0))
+        val targetX = (rect.fx + (rect.fWidth - bw) * 0.5f).roundToInt()
+            .coerceIn((8 * dp).toInt(), (dm.widthPixels - bw - (8 * dp).toInt()).coerceAtLeast(0))
         val targetY = when {
-            rect.y - bh - gap >= topSafe -> rect.y - bh - gap
-            rect.y + rect.size + bh + gap <= dm.heightPixels - (12 * dp).toInt() -> rect.y + rect.size + gap
+            rect.fy - bh - gap >= topSafe -> (rect.fy - bh - gap).roundToInt()
+            rect.bottom + bh + gap <= dm.heightPixels - (12 * dp).toInt() -> (rect.bottom + gap).roundToInt()
             else -> topSafe
         }
         lp.x = targetX
@@ -621,7 +747,13 @@ class GobService : AccessibilityService() {
             val guessed = if (frame != null) BoardLocator.locateInitial(frame, hint) else null
             main.post {
                 if (s != session || !isActive || !calibrating) return@post
+                releaseCalAssets()
                 calFrame = frame
+                if (frame != null) {
+                    calBitmap = runCatching {
+                        Bitmap.createBitmap(frame.pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888)
+                    }.getOrNull()
+                }
                 showCalibrationOverlay(guessed ?: hint ?: defaultRect())
             }
         }
@@ -629,13 +761,17 @@ class GobService : AccessibilityService() {
 
     private fun showCalibrationOverlay(initial: BoardRect) {
         removeView(calibrationView)
+        val f = calFrame
         val overlay = CalibrationOverlay(
             ctx = this,
             initial = initial,
+            calBitmap = calBitmap,
+            bitmapOriginX = f?.originX ?: 0,
+            bitmapOriginY = f?.originY ?: 0,
             onAutoSnap = { current ->
-                val f = calFrame ?: return@CalibrationOverlay
+                val frame = calFrame ?: return@CalibrationOverlay
                 visionThread.execute {
-                    val snapped = BoardLocator.snap(f, current) ?: BoardLocator.locate(f)
+                    val snapped = BoardLocator.snap(frame, current) ?: BoardLocator.locate(frame)
                     main.post {
                         if (calibrating && snapped != null) calibrationView?.setBoardRect(snapped)
                     }
@@ -653,6 +789,7 @@ class GobService : AccessibilityService() {
         val frame = calFrame
         calFrame = null
         removeView(calibrationView); calibrationView = null; calibrating = false
+        calBitmap?.takeIf { !it.isRecycled }?.recycle(); calBitmap = null
         hideOverlays(false)
 
         val dm = resources.displayMetrics
@@ -660,6 +797,10 @@ class GobService : AccessibilityService() {
             .putFloat("x1", rect.x.toFloat())
             .putFloat("y1", rect.y.toFloat())
             .putFloat("x2", (rect.x + rect.size).toFloat())
+            .putFloat("fx", rect.fx)
+            .putFloat("fy", rect.fy)
+            .putFloat("fw", rect.fWidth)
+            .putFloat("fh", rect.fHeight)
             .putInt("sw", dm.widthPixels)
             .putInt("sh", dm.heightPixels)
             .apply()
@@ -696,17 +837,20 @@ class GobService : AccessibilityService() {
     }
 
     private fun finishCalibrationReset() {
-        calFrame = null
+        releaseCalAssets()
         removeView(calibrationView); calibrationView = null; calibrating = false
         hideOverlays(false)
-        prefs.edit().remove("x1").remove("y1").remove("x2").remove("sw").remove("sh").apply()
+        prefs.edit()
+            .remove("x1").remove("y1").remove("x2")
+            .remove("fx").remove("fy").remove("fw").remove("fh")
+            .remove("sw").remove("sh").apply()
         visionThread.execute { detector.setManualLocked(null) }
         show("Otomatik algılama", "Tahta aranıyor…", null)
         if (isActive) scheduleLoop(session, 0L)
     }
 
     private fun cancelCalibration() {
-        calFrame = null
+        releaseCalAssets()
         removeView(calibrationView); calibrationView = null; calibrating = false
         hideOverlays(false)
         if (isActive) scheduleLoop(session, 0L)
@@ -766,8 +910,8 @@ class GobService : AccessibilityService() {
         if (b != null) {
             val r = boardRect
             val at = IntArray(2).also { b.getLocationOnScreen(it) }
-            val overlaps = r == null || (at[1] < r.y + r.size && at[1] + b.height > r.y &&
-                at[0] < r.x + r.size && at[0] + b.width > r.x)
+            val overlaps = r == null || (at[1] < r.bottom && at[1] + b.height > r.fy &&
+                at[0] < r.right && at[0] + b.width > r.fx)
             val bv = if (hide && overlaps) View.INVISIBLE else View.VISIBLE
             if (b.visibility != bv) {
                 b.visibility = bv
@@ -834,8 +978,16 @@ class GobService : AccessibilityService() {
                 prefs.edit().putBoolean("threat", threatMode).apply()
                 updateThreatBtnStyle()
                 if (!threatMode) {
+                    threatPending = false
                     currentThreatArrow = null
+                    currentThreatMove = null
                     redrawArrows()
+                } else {
+                    val p = lastPosEvent
+                    if (p != null && fen != null && lastMyTurn) {
+                        if (mainSearchActive) threatPending = true
+                        else requestThreat(p, session, analysisSeq)
+                    }
                 }
             }
         }

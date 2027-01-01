@@ -1,0 +1,1211 @@
+===== app/src/main/java/com/gob/chess/util/BoardGeometry.kt =====
+package com.gob.chess.util
+
+import android.graphics.PointF
+
+object BoardGeometry {
+    fun squareToScreen(
+        square: String,
+        boardLeft: Float, boardTop: Float,
+        boardWidth: Float, boardHeight: Float,
+        blackAtBottom: Boolean
+    ): PointF {
+        require(square.length >= 2)
+        val file = square[0] - 'a'
+        val rank = square[1] - '1'
+        val col = if (blackAtBottom) 7 - file else file
+        val row = if (blackAtBottom) rank else 7 - rank
+        val sqW = boardWidth / 8f
+        val sqH = boardHeight / 8f
+        return PointF(boardLeft + (col + 0.5f) * sqW, boardTop + (row + 0.5f) * sqH)
+    }
+
+    fun isBlackAtBottom(directionDegrees: Float): Boolean {
+        return kotlin.math.abs(directionDegrees) > 100f
+    }
+}
+===== app/src/main/java/com/gob/chess/vision/Frame.kt =====
+package com.gob.chess.vision
+
+import kotlin.math.sqrt
+
+class Frame(
+    val pixels: IntArray, val width: Int, val height: Int,
+    val originX: Int = 0, val originY: Int = 0
+) {
+    fun at(x: Int, y: Int): Int =
+        pixels[y.coerceIn(0, height - 1) * width + x.coerceIn(0, width - 1)]
+}
+
+data class BoardRect(val x: Int, val y: Int, val size: Int)
+
+internal fun colorDistSq(a: Int, b: Int): Int {
+    val r = ((a shr 16) and 255) - ((b shr 16) and 255)
+    val g = ((a shr 8) and 255) - ((b shr 8) and 255)
+    val bl = (a and 255) - (b and 255)
+    return r * r + g * g + bl * bl
+}
+
+internal fun colorDist(a: Int, b: Int): Float = sqrt(colorDistSq(a, b).toFloat())
+
+internal fun median4(a: Int, b: Int, c: Int, d: Int): Int {
+    fun ch(s: Int): Int {
+        val p = (a shr s) and 255; val q = (b shr s) and 255
+        val r = (c shr s) and 255; val t = (d shr s) and 255
+        return (p + q + r + t - minOf(p, q, minOf(r, t)) - maxOf(p, q, maxOf(r, t))) / 2
+    }
+    return (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+}
+===== app/src/main/java/com/gob/chess/vision/BoardDetector.kt =====
+package com.gob.chess.vision
+
+import com.gob.chess.core.GameTracker
+import com.gob.chess.core.PositionDecoder
+import com.gob.chess.util.AppLog
+import kotlin.math.abs
+
+class BoardDetector(private val recognizer: PieceRecognizer, private val tracker: GameTracker) {
+
+    sealed class Event {
+        object Idle : Event()
+        class Searching(val clearUi: Boolean) : Event()
+        object Lost : Event()
+        class Rejected(val reason: String, val soft: Boolean = false) : Event()
+        class Position(
+            val fen: String,
+            val posCmd: String,
+            val rect: BoardRect,
+            val blackAtBottom: Boolean,
+            val sideGuessed: Boolean,
+            val source: String = "ONNX",
+            val detectMs: Long = 0L
+        ) : Event()
+    }
+
+    private companion object {
+        const val LOST_MS = 10_000L
+        const val CLEAR_UI_MS = 2_200L
+        const val RESET_GAP_MS = 8_000L
+        const val LOCATE_INTERVAL_MS = 1_400L
+        const val FAST_RETRY_MS = 900L
+        const val SLOW_RETRY_MS = 4_000L
+        const val MAX_FAST_RETRIES = 3
+        val START_REVERSED = PositionDecoder.START.reversed()
+    }
+
+    var manual: BoardRect? = null
+    var autoLocate = true
+    var requiredStill = 1
+    var forcedBlackBottom: Boolean? = null
+        set(v) { if (field != v) { field = v; resetGame() } }
+
+    @Volatile var needsFullFrame: Boolean = true
+        private set
+
+    private val templates = TemplateCache()
+    private var rect: BoardRect? = null
+    private var lastRect: BoardRect? = null
+    private var previous: IntArray? = null
+    private var processed: IntArray? = null
+    private var accepted: IntArray? = null
+    private var still = 0
+    private var bad = 0
+    private var retryCount = 0
+    private var rejectStreak = 0
+    private var lastSeen = 0L
+    private var retryAt = 0L
+    private var nextLocateAt = 0L
+    private var blackBottom: Boolean? = null
+    private var outputIsScreenOrder: Boolean? = null
+    private var loggedBoard = false
+    private var forceReadNext = false
+
+    fun reset() {
+        rect = null; lastRect = null; lastSeen = 0L; nextLocateAt = 0L; forceReadNext = false
+        needsFullFrame = true
+        resetGame()
+    }
+
+    fun setManualLocked(r: BoardRect?) {
+        manual = r
+        rect = r
+        lastRect = r
+        lastSeen = 0L
+        nextLocateAt = 0L
+        forceReadNext = (r != null)
+        needsFullFrame = (r == null)
+        resetGame()
+    }
+
+    private fun resetGame() {
+        previous = null; processed = null; accepted = null
+        still = 0; bad = 0; retryCount = 0; retryAt = 0L; rejectStreak = 0
+        blackBottom = null; loggedBoard = false
+        templates.clear()
+        tracker.reset()
+    }
+
+    fun flipSideToMove(): Event {
+        val r = rect ?: return Event.Idle
+        val pos = tracker.flipSide() ?: return Event.Idle
+        return Event.Position(pos.fen, pos.posCmd, r, blackBottom ?: false, false, "FLIP", 0L)
+    }
+
+    private fun hamming(a: String, b: String): Int {
+        var d = 0
+        for (i in 0 until minOf(a.length, b.length)) if (a[i] != b[i]) d++
+        return d + abs(a.length - b.length)
+    }
+
+    fun process(f: Frame, now: Long): Event {
+        val t0 = now
+        if (lastSeen == 0L) lastSeen = now
+        val forcedRead = forceReadNext && manual != null
+        var r = rect
+
+        if (forcedRead) {
+            r = manual
+            forceReadNext = false
+            bad = 0
+            nextLocateAt = 0L
+        } else if (r != null && BoardLocator.isBoard(f, r, relaxed = true)) {
+            bad = 0
+            nextLocateAt = 0L
+        } else {
+            val badLimit = if (manual != null) 5 else 4
+            if (r != null && ++bad < badLimit) {
+                if (bad >= 2) needsFullFrame = true
+                return Event.Idle
+            }
+            val m = manual?.let { c ->
+                c.takeIf { BoardLocator.isBoard(f, it, relaxed = true) }
+                    ?: BoardLocator.snap(f, c)
+            }
+            val near = if (m == null) lastRect?.let { BoardLocator.snap(f, it) } else null
+            r = m ?: near ?: if (autoLocate && now >= nextLocateAt) {
+                nextLocateAt = now + LOCATE_INTERVAL_MS
+                BoardLocator.locate(f)
+            } else null
+
+            if (r == null) {
+                needsFullFrame = true
+                val gap = now - lastSeen
+                return if (gap > LOST_MS) Event.Lost else Event.Searching(clearUi = gap > CLEAR_UI_MS)
+            }
+
+            val wasGap = now - lastSeen > RESET_GAP_MS
+            val moved = lastRect?.let {
+                val tol = maxOf(28, it.size / 25)
+                abs(r.x - it.x) > tol || abs(r.y - it.y) > tol || abs(r.size - it.size) > tol
+            } ?: true
+            if (wasGap || moved) {
+                resetGame()
+            } else {
+                previous = null
+                bad = 0
+                nextLocateAt = 0L
+            }
+            rect = r; lastRect = r
+            still = 0; bad = 0; retryCount = 0; retryAt = 0L; nextLocateAt = 0L
+        }
+
+        lastSeen = now
+        val area: BoardRect = r ?: run {
+            needsFullFrame = true
+            return Event.Searching(clearUi = false)
+        }
+        needsFullFrame = false
+
+        val cur = SquareAnalyzer.sample(f, area)
+        val prev = previous
+        previous = cur
+
+        val acc = accepted
+        val done = processed
+        // Sıfır tahsisli erken çıkış: tahta son kabul edilen kare ile birebir aynı
+        if (!forcedRead && acc != null && !SquareAnalyzer.hasAnyDiff(acc, cur) &&
+            (done == null || !SquareAnalyzer.hasAnyDiff(done, cur))
+        ) {
+            return Event.Idle
+        }
+
+        val sameRaw = done != null && !SquareAnalyzer.hasAnyDiff(done, cur)
+        if (!forcedRead && !sameRaw) { retryCount = 0; retryAt = 0L }
+        val retrying = !forcedRead && sameRaw && retryAt != 0L && now >= retryAt
+        if (!forcedRead && sameRaw && !retrying) return Event.Idle
+
+        // 1) Tier-1: Kenar-enerjili hızlı optik yol (normal hamle, alış, rok — ~1 ms)
+        val knownBlack = blackBottom
+        val currentPlacement = tracker.placement
+        if (!forcedRead && acc != null && knownBlack != null && currentPlacement != null && !retrying) {
+            val rawDiff = SquareAnalyzer.pieceDiff(acc, cur)
+            val fenDiff = if (knownBlack) rawDiff.reversed() else rawDiff
+            when (val fast = tracker.tryFastMove(fenDiff)) {
+                is GameTracker.Update.Position -> {
+                    accepted = cur; processed = cur
+                    retryCount = 0; retryAt = 0L; rejectStreak = 0
+                    val dt = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                    return Event.Position(fast.fen, fast.posCmd, area, knownBlack, false, fast.source, dt)
+                }
+                GameTracker.Update.Unchanged -> {
+                    processed = cur
+                    retryCount = 0; retryAt = 0L; rejectStreak = 0
+                    return Event.Idle
+                }
+                else -> Unit
+            }
+
+            // 2) Tier-2: Tema şablon önbelleği (terfi, geçerken alma, 2-ply çift hamle — ~1-2 ms)
+            val tplProbs = templates.classifyChanged(cur, fenDiff, currentPlacement, knownBlack)
+            if (tplProbs != null) {
+                val changedMask = BooleanArray(64) { fenDiff.diffCount[it] >= 5 }
+                when (val tpl = tracker.acceptMovesOnly(tplProbs, changedMask, "TPL")) {
+                    is GameTracker.Update.Position -> {
+                        accepted = cur; processed = cur
+                        retryCount = 0; retryAt = 0L; rejectStreak = 0
+                        val dt = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                        return Event.Position(tpl.fen, tpl.posCmd, area, knownBlack, false, tpl.source, dt)
+                    }
+                    GameTracker.Update.Unchanged -> {
+                        processed = cur
+                        retryCount = 0; retryAt = 0L; rejectStreak = 0
+                        return Event.Idle
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        // 3) Stabilite kapısı (sadece ağır ONNX'e düşerken)
+        val isStable = prev != null && run {
+            val pd = SquareAnalyzer.pieceDiff(prev, cur)
+            pd.diffCount.none { it >= 5 }
+        }
+        still = if (isStable) still + 1 else 0
+        if (!forcedRead && !retrying && still < requiredStill.coerceIn(1, 2)) {
+            return Event.Idle
+        }
+
+        // 4) Tier-3: Tam ONNX ViT okuma + şablon öğrenme
+        retryAt = 0L
+        val reading = recognizer.recognize(f, area)
+        processed = cur
+        val rawSeen = PositionDecoder.argmax(reading.probs)
+        val rawDistStart = hamming(rawSeen, PositionDecoder.START)
+        val rawDistRev = hamming(rawSeen, START_REVERSED)
+
+        if (outputIsScreenOrder == null) {
+            if (rawDistRev <= 4 && rawDistRev + 8 < rawDistStart) {
+                outputIsScreenOrder = true
+                AppLog.i("Model çıktı sırası algılandı: EKRAN sırası (hata=$rawDistRev)")
+            } else if (rawDistStart <= 4 && (forcedBlackBottom == true || reading.blackAtBottom == true)) {
+                outputIsScreenOrder = false
+                AppLog.i("Model çıktı sırası algılandı: FEN sırası (hata=$rawDistStart)")
+            }
+        }
+
+        val black = forcedBlackBottom
+            ?: if (blackBottom == null || rawDistStart <= 4 || rawDistRev <= 4)
+                reading.blackAtBottom ?: blackBottom ?: (rawDistRev <= 4 && rawDistRev + 8 < rawDistStart)
+            else blackBottom!!
+        blackBottom = black
+
+        val probs = if (outputIsScreenOrder == true && black) reading.probs.reversedArray() else reading.probs
+        val seen = PositionDecoder.argmax(probs)
+        if (!loggedBoard) {
+            loggedBoard = true
+            AppLog.i("İlk okuma (black=$black, screenOrder=$outputIsScreenOrder):\n${seen.chunked(8).joinToString("\n")}")
+        }
+
+        fun toFenOrder(a: BooleanArray) = BooleanArray(64) { a[if (black) 63 - it else it] }
+        val changed = accepted?.let { toFenOrder(SquareAnalyzer.changed(it, cur)) }
+        val marks = toFenOrder(SquareAnalyzer.highlighted(f, area))
+
+        return when (val u = tracker.accept(probs, changed, marks, !black, retrying || forcedRead)) {
+            is GameTracker.Update.Position -> {
+                accepted = cur; retryCount = 0; retryAt = 0L; rejectStreak = 0
+                templates.learn(cur, probs, marks, black)
+                val dt = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                Event.Position(u.fen, u.posCmd, area, black, u.sideGuessed, u.source, dt)
+            }
+            GameTracker.Update.Unchanged -> {
+                if (seen == tracker.placement) {
+                    accepted = cur
+                    templates.learn(cur, probs, marks, black)
+                }
+                retryCount = 0; retryAt = 0L; rejectStreak = 0
+                Event.Idle
+            }
+            is GameTracker.Update.Rejected -> {
+                rejectStreak++
+                val delay = if (retryCount < MAX_FAST_RETRIES) FAST_RETRY_MS else SLOW_RETRY_MS
+                if (retryCount < MAX_FAST_RETRIES) retryCount++
+                retryAt = now + delay
+                Event.Rejected(u.reason, soft = rejectStreak < 2)
+            }
+        }
+    }
+}
+===== app/src/main/java/com/gob/chess/vision/BoardLocator.kt =====
+package com.gob.chess.vision
+
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+
+object BoardLocator {
+    private val OFF = floatArrayOf(0.10f, 0.90f)
+    private val PROBE = intArrayOf(0, 0, 0, 4, 1, 6, 3, 2, 4, 4, 6, 1, 7, 3, 7, 6)
+    private const val SMALL = 360
+    private const val SEP_SQ = 576
+
+    private class Cand(val inl: Int, val sep: Float, val x: Int, val y: Int, val s: Int)
+    private class Fit(val score: Float, val x: Float, val y: Float, val s: Float)
+
+    fun locateInitial(f: Frame, hint: BoardRect?): BoardRect? =
+        hint?.let { snap(f, it) ?: it.takeIf { c -> isBoard(f, c, relaxed = true) } } ?: locate(f)
+
+    fun locate(f: Frame): BoardRect? {
+        if (f.width < 120 || f.height < 120) return null
+        val k = maxOf(1f, min(f.width, f.height) / SMALL.toFloat())
+        val small = shrink(f, k)
+        val w = small.width
+        val h = small.height
+        val cands = ArrayList<Cand>()
+        val cells = IntArray(64)
+        val off = Array(8) { IntArray(2) }
+        var s = (min(w, h) * 0.5f).toInt()
+        while (s <= min(w, h)) {
+            val c = s / 8f
+            for (i in 0 until 8) for (j in 0 until 2) off[i][j] = ((i + OFF[j]) * c).toInt()
+            var y = 0
+            while (y + s <= h) {
+                var x = 0
+                while (x + s <= w) {
+                    var hits = 0
+                    var p = 0
+                    while (p < PROBE.size) {
+                        val py = y + off[PROBE[p]][0]
+                        val q = PROBE[p + 1]
+                        if (colorDistSq(small.at(x + off[q][0], py), small.at(x + off[q + 1][0], py)) > SEP_SQ) hits++
+                        p += 2
+                    }
+                    if (hits >= 6) {
+                        for (r in 0 until 8) for (q in 0 until 8) {
+                            val x0 = x + off[q][0]; val x1 = x + off[q][1]
+                            val y0 = y + off[r][0]; val y1 = y + off[r][1]
+                            cells[r * 8 + q] = median4(
+                                small.at(x0, y0), small.at(x1, y0), small.at(x0, y1), small.at(x1, y1)
+                            )
+                        }
+                        val (inl, sep) = classify(cells)
+                        if (sep > 24f && inl >= 50) cands.add(Cand(inl, sep, x, y, s))
+                    }
+                    x += 2
+                }
+                y += 2
+            }
+            s += 3
+        }
+        cands.sortWith(
+            compareByDescending<Cand> { it.inl }
+                .thenByDescending { it.sep }
+                .thenByDescending { it.s }
+        )
+        val seeds = ArrayList<Cand>()
+        for (c in cands) {
+            val t = c.s / 24f
+            if (seeds.all { abs(c.x - it.x) > t || abs(c.y - it.y) > t || abs(c.s - it.s) > t }) seeds.add(c)
+            if (seeds.size >= 12) break
+        }
+        val best = seeds.mapNotNull { refine(f, it.x * k, it.y * k, it.s * k) }.maxByOrNull { it.score }
+        return best?.let { toRect(f, it) }
+    }
+
+    fun snap(f: Frame, r: BoardRect): BoardRect? =
+        refine(f, (r.x - f.originX).toFloat(), (r.y - f.originY).toFloat(), r.size.toFloat())
+            ?.let { toRect(f, it) }
+
+    fun isBoard(f: Frame, r: BoardRect, relaxed: Boolean = false): Boolean {
+        val x = r.x - f.originX
+        val y = r.y - f.originY
+        if (x < -8 || y < -8 || x + r.size > f.width + 8 || y + r.size > f.height + 8) return false
+        val (inl, sep) = classify(backgrounds(f, x.toFloat(), y.toFloat(), r.size.toFloat()))
+        return if (relaxed) inl >= 36 && sep >= 18f else inl >= 48 && sep >= 24f
+    }
+
+    fun backgrounds(f: Frame, x: Float, y: Float, s: Float): IntArray {
+        val c = s / 8f
+        return IntArray(64) { i ->
+            val r = i / 8; val q = i % 8
+            val x0 = (x + (q + OFF[0]) * c).toInt(); val x1 = (x + (q + OFF[1]) * c).toInt()
+            val y0 = (y + (r + OFF[0]) * c).toInt(); val y1 = (y + (r + OFF[1]) * c).toInt()
+            median4(f.at(x0, y0), f.at(x1, y0), f.at(x0, y1), f.at(x1, y1))
+        }
+    }
+
+    fun classColors(cells: IntArray): IntArray = IntArray(2) { parity ->
+        val v = Array(3) { IntArray(32) }
+        var n = 0
+        for (i in 0 until 64) {
+            if ((i / 8 + i % 8) % 2 != parity) continue
+            for (ch in 0 until 3) v[ch][n] = (cells[i] shr (16 - 8 * ch)) and 255
+            n++
+        }
+        v.forEach { it.sort() }
+        fun m(ch: Int) = (v[ch][15] + v[ch][16]) / 2
+        (m(0) shl 16) or (m(1) shl 8) or m(2)
+    }
+
+    private fun classify(cells: IntArray): Pair<Int, Float> {
+        val m = classColors(cells)
+        val sep = colorDist(m[0], m[1])
+        val threshSq = (sep * 0.32f) * (sep * 0.32f)
+        var inl = 0
+        for (i in 0 until 64) if (colorDistSq(cells[i], m[(i / 8 + i % 8) % 2]) < threshSq) inl++
+        return inl to sep
+    }
+
+    private fun lineScore(f: Frame, p: Float, o: Float, s: Float, vertical: Boolean): Float {
+        val c = s / 8f
+        var total = 0f
+        for (k in 0..8) {
+            val pos = (p + k * c).roundToInt()
+            var sum = 0f
+            for (i in 0 until 8) for (off in OFF) {
+                val t = (o + (i + off) * c).roundToInt()
+                val d = if (vertical) colorDist(f.at(pos - 3, t), f.at(pos + 2, t))
+                else colorDist(f.at(t, pos - 3), f.at(t, pos + 2))
+                sum += min(d, 40f)
+            }
+            total += sum / 16f
+        }
+        return total
+    }
+
+    private fun refine(f: Frame, x0: Float, y0: Float, s0: Float): Fit? {
+        val (quickInl, quickSep) = classify(backgrounds(f, x0, y0, s0))
+        if (quickInl < 36 || quickSep < 18f) return null
+        val maxSide = min(f.width, f.height) + 8
+        var x = x0; var y = y0; var s = s0; var value = 0f
+        for (inc in intArrayOf(4, 1)) {
+            val r = if (inc == 4) (s / 8f * 0.35f).toInt() else 4
+            var bv = -1f; var bx = x; var by = y; var bs = s
+            for (ds in -r..r step inc) {
+                val ns = s + ds
+                if (ns < 64f || ns > maxSide) continue
+                var vx = -1f; var cx = x; var vy = -1f; var cy = y
+                for (dx in -r..r step inc) {
+                    if (x + dx < -6 || x + dx + ns > f.width + 6) continue
+                    val v = lineScore(f, x + dx, y, ns, true)
+                    if (v > vx) { vx = v; cx = x + dx }
+                }
+                if (vx < 0) continue
+                for (dy in -r..r step inc) {
+                    if (y + dy < -6 || y + dy + ns > f.height + 6) continue
+                    val v = lineScore(f, y + dy, cx, ns, false)
+                    if (v > vy) { vy = v; cy = y + dy }
+                }
+                if (vy < 0) continue
+                if (vx + vy > bv) { bv = vx + vy; bx = cx; by = cy; bs = ns }
+            }
+            if (bv < 0) return null
+            x = bx; y = by; s = bs; value = bv
+        }
+        val (inl, sep) = classify(backgrounds(f, x, y, s))
+        if (inl < 52 || sep < 24f) return null
+        return Fit(value * (inl / 64f).pow(4), x, y, s)
+    }
+
+    private fun toRect(f: Frame, t: Fit): BoardRect {
+        val size = min(t.s.roundToInt(), min(f.width, f.height)).coerceAtLeast(1)
+        val x = t.x.roundToInt().coerceIn(0, f.width - size)
+        val y = t.y.roundToInt().coerceIn(0, f.height - size)
+        return BoardRect(x + f.originX, y + f.originY, size)
+    }
+
+    private fun shrink(f: Frame, k: Float): Frame {
+        val w = maxOf(1, (f.width / k).roundToInt())
+        val h = maxOf(1, (f.height / k).roundToInt())
+        val out = IntArray(w * h)
+        for (y in 0 until h) {
+            val y0 = (y * k).toInt()
+            val y1 = maxOf(y0 + 1, min(f.height, ((y + 1) * k).toInt()))
+            for (x in 0 until w) {
+                val x0 = (x * k).toInt()
+                val x1 = maxOf(x0 + 1, min(f.width, ((x + 1) * k).toInt()))
+                var r = 0; var g = 0; var b = 0; var n = 0
+                for (yy in y0 until y1) for (xx in x0 until x1) {
+                    val p = f.at(xx, yy)
+                    r += (p shr 16) and 255; g += (p shr 8) and 255; b += p and 255; n++
+                }
+                out[y * w + x] = ((r / n) shl 16) or ((g / n) shl 8) or (b / n)
+            }
+        }
+        return Frame(out, w, h)
+    }
+}
+===== app/src/main/java/com/gob/chess/vision/SquareAnalyzer.kt =====
+package com.gob.chess.vision
+
+import kotlin.math.abs
+
+object SquareAnalyzer {
+    internal const val SAMPLE_N = 14
+    private const val INNER_AREA = 100f
+
+    class PieceDiff(
+        val diffCount: IntArray,
+        val occA: FloatArray,
+        val occB: FloatArray,
+        val edgeSumA: IntArray,
+        val edgeSumB: IntArray,
+        val bodyLumA: FloatArray,
+        val bodyLumB: FloatArray,
+        val bodyCountA: IntArray,
+        val bodyCountB: IntArray
+    ) {
+        fun reversed(): PieceDiff = PieceDiff(
+            diffCount = IntArray(64) { diffCount[63 - it] },
+            occA = FloatArray(64) { occA[63 - it] },
+            occB = FloatArray(64) { occB[63 - it] },
+            edgeSumA = IntArray(64) { edgeSumA[63 - it] },
+            edgeSumB = IntArray(64) { edgeSumB[63 - it] },
+            bodyLumA = FloatArray(64) { bodyLumA[63 - it] },
+            bodyLumB = FloatArray(64) { bodyLumB[63 - it] },
+            bodyCountA = IntArray(64) { bodyCountA[63 - it] },
+            bodyCountB = IntArray(64) { bodyCountB[63 - it] }
+        )
+    }
+
+    // 8 kenar-orta piksel: köşe koordinat harflerinden (a..h, 1..8) ve taş merkezinden uzak
+    private val EDGE_IDX = intArrayOf(70, 112, 83, 125, 5, 8, 187, 190)
+
+    fun sample(f: Frame, r: BoardRect): IntArray {
+        val c = r.size / 8f
+        val x0 = r.x - f.originX
+        val y0 = r.y - f.originY
+        val out = IntArray(64 * SAMPLE_N * SAMPLE_N)
+        var k = 0
+        for (sq in 0 until 64) for (j in 0 until SAMPLE_N) for (i in 0 until SAMPLE_N) {
+            val u = (i + 0.5f) / SAMPLE_N * 0.90f + 0.05f
+            val v = (j + 0.5f) / SAMPLE_N * 0.90f + 0.05f
+            out[k++] = f.at((x0 + (sq % 8 + u) * c).toInt(), (y0 + (sq / 8 + v) * c).toInt())
+        }
+        return out
+    }
+
+    /** Sıfır tahsisli hızlı fark kontrolü: idle karelerde gereksiz analizleri atlar. */
+    fun hasAnyDiff(a: IntArray, b: IntArray): Boolean {
+        val sqSize = SAMPLE_N * SAMPLE_N
+        val limit = (sqSize * 0.05f).toInt()
+        for (sq in 0 until 64) {
+            var n = 0
+            val start = sq * sqSize
+            val end = start + sqSize
+            for (k in start until end) {
+                val p = a[k]
+                val q = b[k]
+                if (abs(((p shr 16) and 255) - ((q shr 16) and 255)) > 18 ||
+                    abs(((p shr 8) and 255) - ((q shr 8) and 255)) > 18 ||
+                    abs((p and 255) - (q and 255)) > 18
+                ) {
+                    if (++n > limit) return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun changed(a: IntArray, b: IntArray): BooleanArray = BooleanArray(64) { sq ->
+        var n = 0
+        val start = sq * SAMPLE_N * SAMPLE_N
+        val end = start + SAMPLE_N * SAMPLE_N
+        for (k in start until end) {
+            val p = a[k]
+            val q = b[k]
+            if (abs(((p shr 16) and 255) - ((q shr 16) and 255)) > 18 ||
+                abs(((p shr 8) and 255) - ((q shr 8) and 255)) > 18 ||
+                abs((p and 255) - (q and 255)) > 18
+            ) n++
+        }
+        n > SAMPLE_N * SAMPLE_N * 0.05f
+    }
+
+    /** Vurgu, solma ve şah çekme parlamalarını yok sayarak gerçek taş/siluet değişimini ölçer. */
+    fun pieceDiff(a: IntArray, b: IntArray): PieceDiff {
+        val diffCount = IntArray(64)
+        val occA = FloatArray(64)
+        val occB = FloatArray(64)
+        val edgeSumA = IntArray(64)
+        val edgeSumB = IntArray(64)
+        val bodyLumA = FloatArray(64)
+        val bodyLumB = FloatArray(64)
+        val bodyCountA = IntArray(64)
+        val bodyCountB = IntArray(64)
+
+        val rBuf = IntArray(8)
+        val gBuf = IntArray(8)
+        val bBuf = IntArray(8)
+        val bgTolSq = 24 * 24
+
+        for (sq in 0 until 64) {
+            val base = sq * SAMPLE_N * SAMPLE_N
+            val bgA = medianEdgeColor(a, base, rBuf, gBuf, bBuf)
+            val bgB = medianEdgeColor(b, base, rBuf, gBuf, bBuf)
+            val bgShift = colorDist(bgA, bgB)
+            val pieceTol = (24f + bgShift * 0.45f).coerceAtMost(58f)
+            val pieceTolSq = (pieceTol * pieceTol).toInt()
+
+            var diffs = 0
+            var cA = 0
+            var cB = 0
+            var eA = 0
+            var eB = 0
+            var sA = 0f
+            var sB = 0f
+            var bcA = 0
+            var bcB = 0
+
+            for (j in 2..11) {
+                val row = base + j * SAMPLE_N
+                for (i in 2..11) {
+                    val idx = row + i
+                    val p = a[idx]
+                    val q = b[idx]
+                    val edgeA = localEdge(p, a[idx + 1], a[idx + SAMPLE_N])
+                    val edgeB = localEdge(q, b[idx + 1], b[idx + SAMPLE_N])
+                    val dBgA = colorDistSq(p, bgA)
+                    val dBgB = colorDistSq(q, bgB)
+
+                    val pIsFg = dBgA > bgTolSq || edgeA >= 26
+                    val qIsFg = dBgB > bgTolSq || edgeB >= 26
+
+                    if (edgeA >= 24) eA++
+                    if (edgeB >= 24) eB++
+                    if (pIsFg) {
+                        cA++
+                        if (edgeA < 22) { sA += luma(p); bcA++ }
+                    }
+                    if (qIsFg) {
+                        cB++
+                        if (edgeB < 22) { sB += luma(q); bcB++ }
+                    }
+
+                    val hasEdge = edgeA >= 20 || edgeB >= 20
+                    if (hasEdge && (pIsFg != qIsFg || (pIsFg && qIsFg && colorDistSq(p, q) > pieceTolSq))) {
+                        diffs++
+                    }
+                }
+            }
+            diffCount[sq] = diffs
+            occA[sq] = cA / INNER_AREA
+            occB[sq] = cB / INNER_AREA
+            edgeSumA[sq] = eA
+            edgeSumB[sq] = eB
+            bodyCountA[sq] = bcA
+            bodyCountB[sq] = bcB
+            bodyLumA[sq] = if (bcA > 0) sA / bcA else 0f
+            bodyLumB[sq] = if (bcB > 0) sB / bcB else 0f
+        }
+        return PieceDiff(diffCount, occA, occB, edgeSumA, edgeSumB, bodyLumA, bodyLumB, bodyCountA, bodyCountB)
+    }
+
+    fun highlighted(f: Frame, r: BoardRect): BooleanArray {
+        val cells = BoardLocator.backgrounds(
+            f, (r.x - f.originX).toFloat(), (r.y - f.originY).toFloat(), r.size.toFloat()
+        )
+        val m = BoardLocator.classColors(cells)
+        return BooleanArray(64) { colorDist(cells[it], m[(it / 8 + it % 8) % 2]) > 25f }
+    }
+
+    internal fun medianEdgeColor(arr: IntArray, base: Int, r: IntArray, g: IntArray, b: IntArray): Int {
+        for (k in 0 until 8) {
+            val c = arr[base + EDGE_IDX[k]]
+            r[k] = (c shr 16) and 255
+            g[k] = (c shr 8) and 255
+            b[k] = c and 255
+        }
+        r.sort(); g.sort(); b.sort()
+        return (((r[3] + r[4]) / 2) shl 16) or (((g[3] + g[4]) / 2) shl 8) or ((b[3] + b[4]) / 2)
+    }
+
+    internal fun localEdge(p: Int, right: Int, down: Int): Int {
+        val dr = abs(((p shr 16) and 255) - ((right shr 16) and 255))
+        val dg = abs(((p shr 8) and 255) - ((right shr 8) and 255))
+        val db = abs((p and 255) - (right and 255))
+        val xr = abs(((p shr 16) and 255) - ((down shr 16) and 255))
+        val xg = abs(((p shr 8) and 255) - ((down shr 8) and 255))
+        val xb = abs((p and 255) - (down and 255))
+        return maxOf(maxOf(dr, dg, db), maxOf(xr, xg, xb))
+    }
+
+    private fun luma(c: Int): Float =
+        ((c shr 16) and 255) * 0.299f + ((c shr 8) and 255) * 0.587f + (c and 255) * 0.114f
+}
+===== app/src/main/java/com/gob/chess/vision/TemplateCache.kt =====
+package com.gob.chess.vision
+
+import com.gob.chess.core.PositionDecoder
+import com.gob.chess.util.AppLog
+import kotlin.math.exp
+import kotlin.math.sqrt
+
+/**
+ * Tema bazlı kendi kendini öğrenen şablon önbelleği:
+ * İlk ONNX okumasından sonra taşların arka plandan arındırılmış RGB vektörlerini
+ * (sınıf, kare rengi) bazında tutar. Değişen 1-6 kareyi (terfi, geçerken alma, 2-ply dahil)
+ * ~0.5-2 ms içinde sınıflandırır; belirsizlikte null dönerek ONNX'e devreder.
+ */
+class TemplateCache {
+
+    private companion object {
+        const val DIM = 300 // 10x10 iç bölge x 3 renk kanalı (arka plan farkı)
+        const val SLOTS = 26 // 13 sınıf x 2 kare paritesi (açık/koyu)
+        const val MIN_LEARN_PROB = 0.85f
+        const val MIN_COS = 0.89f
+        const val MIN_GAP = 0.06f
+        const val MIN_NORM_RATIO = 0.70f
+        const val MIN_PROB_WIN = 0.62f
+        const val SOFTMAX_SCALE = 24f
+    }
+
+    private val prototypes = Array(SLOTS) { FloatArray(DIM) }
+    private val norms = FloatArray(SLOTS)
+    private val counts = IntArray(SLOTS)
+    private val charIdx = IntArray(128) { -1 }.also { a ->
+        PositionDecoder.CLASSES.forEachIndexed { i, c -> a[c.code] = i }
+    }
+    private val rBuf = IntArray(8)
+    private val gBuf = IntArray(8)
+    private val bBuf = IntArray(8)
+    private val scratchVec = FloatArray(DIM)
+
+    private fun safeLog(msg: String) {
+        try { AppLog.i(msg) } catch (_: Throwable) {}
+    }
+
+    fun clear() {
+        for (s in 0 until SLOTS) {
+            counts[s] = 0
+            norms[s] = 0f
+            prototypes[s].fill(0f)
+        }
+    }
+
+    fun learnedCount(): Int = counts.count { it > 0 }
+
+    fun learn(
+        screenSample: IntArray,
+        probs: Array<FloatArray>,
+        marks: BooleanArray,
+        blackAtBottom: Boolean
+    ) {
+        val sqStride = SquareAnalyzer.SAMPLE_N * SquareAnalyzer.SAMPLE_N
+
+        // Tema değişimi algılama: mevcut şablonlarla bariz uyuşmayan 2+ yüksek güvenli kare varsa sıfırla
+        var conflicts = 0
+        for (fenSq in 0 until 64) {
+            val bestCls = argmaxClass(probs[fenSq])
+            if (bestCls == 0 || probs[fenSq][bestCls] < 0.90f || marks[fenSq]) continue
+            val slot = bestCls * 2 + parityOf(fenSq)
+            if (counts[slot] == 0) continue
+            val screenSq = if (blackAtBottom) 63 - fenSq else fenSq
+            val norm = extractDescriptor(screenSample, screenSq * sqStride, scratchVec)
+            if (norm < 40f) continue
+            if (cosine(scratchVec, norm, prototypes[slot], norms[slot]) < 0.50f) conflicts++
+        }
+        if (conflicts >= 2) {
+            clear()
+            safeLog("Şablon önbelleği sıfırlandı (tema değişimi: $conflicts uyuşmazlık)")
+        }
+
+        var added = 0
+        for (fenSq in 0 until 64) {
+            val bestCls = argmaxClass(probs[fenSq])
+            if (bestCls == 0 || probs[fenSq][bestCls] < MIN_LEARN_PROB) continue
+            val slot = bestCls * 2 + parityOf(fenSq)
+            // Vurgulu kareyi yalnızca o slot henüz boşsa geçici şablon olarak kullan
+            if (marks[fenSq] && counts[slot] > 0) continue
+
+            val screenSq = if (blackAtBottom) 63 - fenSq else fenSq
+            val norm = extractDescriptor(screenSample, screenSq * sqStride, scratchVec)
+            if (norm < 35f) continue
+
+            val proto = prototypes[slot]
+            if (counts[slot] == 0) {
+                scratchVec.copyInto(proto)
+                norms[slot] = norm
+                counts[slot] = 1
+                added++
+            } else if (!marks[fenSq]) {
+                val sim = cosine(scratchVec, norm, proto, norms[slot])
+                if (sim >= 0.78f) {
+                    val alpha = if (counts[slot] < 4) 0.35f else 0.12f
+                    var sqSum = 0.0
+                    for (k in 0 until DIM) {
+                        val nv = proto[k] * (1f - alpha) + scratchVec[k] * alpha
+                        proto[k] = nv
+                        sqSum += nv * nv
+                    }
+                    norms[slot] = sqrt(sqSum).toFloat()
+                    counts[slot]++
+                }
+            }
+        }
+        if (added > 0) safeLog("Şablon öğrenildi: +$added (toplam ${learnedCount()}/24)")
+    }
+
+    /**
+     * Sadece değişen 1..6 kareyi şablonlarla sınıflandırır. Değişmeyen kareler mevcut FEN'den
+     * yüksek güvenle alınır; en ufak şüphede null dönerek ONNX yolunu devreye alır.
+     */
+    fun classifyChanged(
+        screenSample: IntArray,
+        fenDiff: SquareAnalyzer.PieceDiff,
+        currentPlacement: String,
+        blackAtBottom: Boolean
+    ): Array<FloatArray>? {
+        val changed = ArrayList<Int>(6)
+        for (s in 0 until 64) {
+            if (fenDiff.diffCount[s] >= 5) {
+                changed.add(s)
+                if (changed.size > 6) return null
+            }
+        }
+        if (changed.isEmpty()) return null
+
+        val sqStride = SquareAnalyzer.SAMPLE_N * SquareAnalyzer.SAMPLE_N
+        val out = Array(64) { fenSq ->
+            val cls = charIdx[currentPlacement[fenSq].code]
+            if (cls < 0) return null
+            FloatArray(13) { i -> if (i == cls) 0.985f else 0.015f / 12f }
+        }
+
+        for (fenSq in changed) {
+            val edge = fenDiff.edgeSumB[fenSq]
+            val occ = fenDiff.occB[fenSq]
+
+            if (edge <= 4 && occ <= 0.09f) {
+                // Kesin boş kare
+                out[fenSq] = FloatArray(13) { i -> if (i == 0) 0.96f else 0.04f / 12f }
+                continue
+            }
+            if (edge < 7 && occ < 0.13f) return null // Ara/animasyon durumu
+
+            val parity = parityOf(fenSq)
+            var learnedOnParity = 0
+            for (c in 1..12) if (counts[c * 2 + parity] > 0) learnedOnParity++
+            if (learnedOnParity < 3) return null
+
+            val screenSq = if (blackAtBottom) 63 - fenSq else fenSq
+            val norm = extractDescriptor(screenSample, screenSq * sqStride, scratchVec)
+            if (norm < 35f) return null
+
+            val scores = FloatArray(13) { -2f }
+            var bestCls = -1
+            var bestCos = -2f
+            var secondCos = -2f
+            var bestRatio = 0f
+
+            for (c in 1..12) {
+                val slot = c * 2 + parity
+                if (counts[slot] == 0) continue
+                val pNorm = norms[slot]
+                if (pNorm < 1e-3f) continue
+                val cos = cosine(scratchVec, norm, prototypes[slot], pNorm)
+                val ratio = minOf(norm, pNorm) / maxOf(norm, pNorm)
+                scores[c] = cos
+                if (cos > bestCos) {
+                    secondCos = bestCos
+                    bestCos = cos
+                    bestCls = c
+                    bestRatio = ratio
+                } else if (cos > secondCos) {
+                    secondCos = cos
+                }
+            }
+
+            if (bestCls < 1 || bestCos < MIN_COS || bestRatio < MIN_NORM_RATIO) return null
+            if (secondCos > -1f && bestCos - secondCos < MIN_GAP) return null
+
+            val row = FloatArray(13)
+            var expSum = 0.0
+            for (c in 1..12) {
+                if (scores[c] > -1.5f) {
+                    val e = exp(((scores[c] - bestCos) * SOFTMAX_SCALE).toDouble())
+                    row[c] = e.toFloat()
+                    expSum += e
+                }
+            }
+            val inv = if (expSum > 0.0) (0.985 / expSum).toFloat() else 0f
+            for (c in 1..12) {
+                row[c] = if (scores[c] > -1.5f) row[c] * inv else 0.001f
+            }
+            row[0] = 0.003f
+            val rowSum = row.sum()
+            if (rowSum <= 0f) return null
+            for (c in 0..12) row[c] /= rowSum
+            if (row[bestCls] < MIN_PROB_WIN) return null
+            out[fenSq] = row
+        }
+        return out
+    }
+
+    private fun extractDescriptor(arr: IntArray, base: Int, out: FloatArray): Float {
+        val bg = SquareAnalyzer.medianEdgeColor(arr, base, rBuf, gBuf, bBuf)
+        val br = ((bg shr 16) and 255).toFloat()
+        val bgG = ((bg shr 8) and 255).toFloat()
+        val bb = (bg and 255).toFloat()
+        var k = 0
+        var sqSum = 0.0
+        for (j in 2..11) {
+            val row = base + j * SquareAnalyzer.SAMPLE_N
+            for (i in 2..11) {
+                val p = arr[row + i]
+                val dr = ((p shr 16) and 255) - br
+                val dg = ((p shr 8) and 255) - bgG
+                val db = (p and 255) - bb
+                out[k++] = dr
+                out[k++] = dg
+                out[k++] = db
+                sqSum += dr * dr + dg * dg + db * db
+            }
+        }
+        return sqrt(sqSum).toFloat()
+    }
+
+    private fun cosine(a: FloatArray, aNorm: Float, b: FloatArray, bNorm: Float): Float {
+        val denom = aNorm * bNorm
+        if (denom < 1e-4f) return 0f
+        var dot = 0.0
+        for (i in 0 until DIM) dot += a[i] * b[i]
+        return (dot / denom).toFloat()
+    }
+
+    private fun argmaxClass(p: FloatArray): Int {
+        var best = 0
+        for (i in 1 until 13) if (p[i] > p[best]) best = i
+        return best
+    }
+
+    private fun parityOf(fenSq: Int): Int = ((fenSq / 8) + (fenSq % 8)) and 1
+}
+===== app/src/main/java/com/gob/chess/vision/PieceRecognizer.kt =====
+package com.gob.chess.vision
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.os.SystemClock
+import com.gob.chess.util.AppLog
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.exp
+import kotlin.math.hypot
+
+class PieceRecognizer(private val context: Context) : AutoCloseable {
+
+    class Reading(val probs: Array<FloatArray>, val blackAtBottom: Boolean?)
+
+    private companion object {
+        const val MODEL = "models/cq-vit-s-644-v5-seed1-onnx-int8-r1.onnx"
+        const val CACHE_NAME = "cq_model_v5_int8.onnx"
+        const val SIZE = 644
+        val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+        val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+    }
+
+    private val env = OrtEnvironment.getEnvironment()
+    private var loggedDir = false
+    private var latencyLogs = 0
+    private val session = lazy {
+        val model = ensureModelFile()
+        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val options = OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(threads)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        }
+        env.createSession(model.absolutePath, options).also { s ->
+            AppLog.i("ONNX hazır (${model.length() / 1024} KB, ${threads}T) girdi=${s.inputNames} çıktı=${s.outputNames}")
+        }
+    }
+
+    private val lutR = FloatArray(256) { (it / 255f - MEAN[0]) / STD[0] }
+    private val lutG = FloatArray(256) { (it / 255f - MEAN[1]) / STD[1] }
+    private val lutB = FloatArray(256) { (it / 255f - MEAN[2]) / STD[2] }
+    private val tensorData = FloatArray(3 * SIZE * SIZE)
+    private val buffer = ByteBuffer.allocateDirect(3 * SIZE * SIZE * 4)
+        .order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private val pixels = IntArray(SIZE * SIZE)
+    private var cropBmp: Bitmap? = null
+    private val scaledBmp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+    private val scaledCanvas = Canvas(scaledBmp)
+    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
+    private val srcRect = Rect()
+    private val dstRect = Rect(0, 0, SIZE, SIZE)
+
+    private fun ensureModelFile(): File {
+        val dst = File(context.cacheDir, CACHE_NAME)
+        val marker = File(context.cacheDir, "$CACHE_NAME.ok")
+        val expectedLen = try {
+            context.assets.openFd(MODEL).use { it.length }
+        } catch (_: Exception) {
+            -1L
+        }
+        val ready = dst.exists() && dst.length() > 1024L &&
+            if (expectedLen > 0L) dst.length() == expectedLen else marker.exists()
+        if (ready) return dst
+
+        val tmp = File(context.cacheDir, "$CACHE_NAME.tmp")
+        context.assets.open(MODEL).use { input ->
+            FileOutputStream(tmp).use { output -> input.copyTo(output, 64 * 1024) }
+        }
+        check(tmp.length() > 1024L && (expectedLen <= 0L || tmp.length() == expectedLen)) {
+            "Model kopyası eksik (${tmp.length()} / $expectedLen)"
+        }
+        if (dst.exists()) dst.delete()
+        if (tmp.renameTo(dst)) {
+            try { marker.writeText("${dst.length()}") } catch (_: Exception) {}
+            return dst
+        }
+        return tmp
+    }
+
+    /** Tek iş parçacığından (visionThread) çağır; ilk hamlede donmayı önler. */
+    fun warmup() {
+        if (session.isInitialized()) return
+        try {
+            val t0 = SystemClock.elapsedRealtime()
+            val sess = session.value
+            val inputName = sess.inputNames.firstOrNull() ?: "image"
+            buffer.rewind()
+            val input = OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong()))
+            try {
+                val out = sess.run(mapOf(inputName to input))
+                out.close()
+            } finally {
+                input.close()
+            }
+            AppLog.i("ONNX ön ısıtma tamam (${SystemClock.elapsedRealtime() - t0} ms)")
+        } catch (e: Throwable) {
+            AppLog.w("ONNX ön ısıtma atlandı: ${e.message}")
+        }
+    }
+
+    fun recognize(f: Frame, r: BoardRect): Reading {
+        val t0 = SystemClock.elapsedRealtime()
+        val safeSize = minOf(r.size, f.width, f.height).coerceAtLeast(1)
+        val x = (r.x - f.originX).coerceIn(0, (f.width - safeSize).coerceAtLeast(0))
+        val y = (r.y - f.originY).coerceIn(0, (f.height - safeSize).coerceAtLeast(0))
+
+        var cb = cropBmp
+        if (cb == null || cb.isRecycled || cb.width != safeSize) {
+            cb?.takeIf { !it.isRecycled }?.recycle()
+            cb = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
+            cropBmp = cb
+        }
+        cb.setPixels(f.pixels, y * f.width + x, f.width, 0, 0, safeSize, safeSize)
+        srcRect.set(0, 0, safeSize, safeSize)
+        scaledCanvas.drawBitmap(cb, srcRect, dstRect, blitPaint)
+        scaledBmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+
+        val plane = SIZE * SIZE
+        val plane2 = plane * 2
+        for (i in 0 until plane) {
+            val p = pixels[i]
+            tensorData[i] = lutR[(p shr 16) and 255]
+            tensorData[plane + i] = lutG[(p shr 8) and 255]
+            tensorData[plane2 + i] = lutB[p and 255]
+        }
+        buffer.rewind()
+        buffer.put(tensorData)
+        buffer.rewind()
+
+        val sess = session.value
+        val inputName = sess.inputNames.firstOrNull() ?: "image"
+        val input = OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong()))
+        try {
+            val out = sess.run(mapOf(inputName to input))
+            try {
+                val logitsOpt = out.get("logits")
+                require(logitsOpt.isPresent) { "Modelde 'logits' yok: ${sess.outputNames}" }
+                @Suppress("UNCHECKED_CAST")
+                val logits = (logitsOpt.get().value as Array<Array<FloatArray>>)[0]
+                require(logits.size == 64 && logits[0].size == 13) {
+                    "Beklenmeyen logits boyutu: ${logits.size}x${logits.firstOrNull()?.size}"
+                }
+                val dt = SystemClock.elapsedRealtime() - t0
+                if (latencyLogs < 3 || dt > 1500L) {
+                    latencyLogs++
+                    AppLog.i("ONNX süre=${dt}ms")
+                }
+                return Reading(Array(64) { softmax(logits[it]) }, parseDirection(out))
+            } finally {
+                out.close()
+            }
+        } finally {
+            input.close()
+        }
+    }
+
+    private fun parseDirection(out: OrtSession.Result): Boolean? = runCatching {
+        val opt = out.get("direction")
+        if (!opt.isPresent) return@runCatching null
+        val raw = opt.get().value
+        val dir = when (raw) {
+            is Array<*> -> raw.firstOrNull() as? FloatArray
+            is FloatArray -> raw
+            else -> null
+        }
+        if (dir == null || dir.size < 2 || !dir[0].isFinite() || !dir[1].isFinite()) return@runCatching null
+        val norm = hypot(dir[0].toDouble(), dir[1].toDouble())
+        val deg = Math.toDegrees(atan2(dir[1].toDouble(), dir[0].toDouble()))
+        if (!loggedDir) {
+            loggedDir = true
+            AppLog.i("ONNX direction ham=${dir.joinToString(",")} norm=${"%.3f".format(norm)} açı=${deg.toInt()}°")
+        }
+        if (norm < 1e-3) return@runCatching null
+        val a = abs(deg)
+        when {
+            a >= 120.0 -> true
+            a <= 60.0 -> false
+            else -> null
+        }
+    }.onFailure {
+        if (!loggedDir) {
+            loggedDir = true
+            AppLog.w("ONNX direction okunamadı: ${it.message}")
+        }
+    }.getOrNull()
+
+    private fun softmax(v: FloatArray): FloatArray {
+        require(v.all { it.isFinite() }) { "Model geçersiz sayı üretti" }
+        if (v.all { it >= 0f } && abs(v.sum() - 1f) < 0.01f) return v.copyOf()
+        val max = v.maxOf { it }
+        val e = FloatArray(v.size) { exp(v[it] - max) }
+        val sum = e.sum()
+        return FloatArray(v.size) { e[it] / sum }
+    }
+
+    override fun close() {
+        if (session.isInitialized()) session.value.close()
+        cropBmp?.takeIf { !it.isRecycled }?.recycle()
+        cropBmp = null
+        if (!scaledBmp.isRecycled) scaledBmp.recycle()
+    }
+}

@@ -4,12 +4,6 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
-import android.graphics.Rect
 import android.os.SystemClock
 import com.gob.chess.util.AppLog
 import java.io.File
@@ -33,6 +27,13 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }
 
+    private val scaleR = 1f / (255f * STD[0])
+    private val scaleG = 1f / (255f * STD[1])
+    private val scaleB = 1f / (255f * STD[2])
+    private val biasR = -MEAN[0] / STD[0]
+    private val biasG = -MEAN[1] / STD[1]
+    private val biasB = -MEAN[2] / STD[2]
+
     private val env = OrtEnvironment.getEnvironment()
     private var loggedDir = false
     private var latencyLogs = 0
@@ -41,6 +42,7 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val options = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
+            setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         }
         env.createSession(model.absolutePath, options).also { s ->
@@ -48,30 +50,19 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         }
     }
 
-    private val lutR = FloatArray(256) { (it / 255f - MEAN[0]) / STD[0] }
-    private val lutG = FloatArray(256) { (it / 255f - MEAN[1]) / STD[1] }
-    private val lutB = FloatArray(256) { (it / 255f - MEAN[2]) / STD[2] }
     private val tensorData = FloatArray(3 * SIZE * SIZE)
     private val buffer = ByteBuffer.allocateDirect(3 * SIZE * SIZE * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
-    private val pixels = IntArray(SIZE * SIZE)
-    private var cropBmp: Bitmap? = null
-    private val scaledBmp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-    private val scaledCanvas = Canvas(scaledBmp)
-    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
-    }
-    private val srcRect = Rect()
-    private val dstRect = Rect(0, 0, SIZE, SIZE)
+    private val x0Lut = IntArray(SIZE)
+    private val x1Lut = IntArray(SIZE)
+    private val wxLut = FloatArray(SIZE)
 
     private fun ensureModelFile(): File {
         val dst = File(context.cacheDir, CACHE_NAME)
         val marker = File(context.cacheDir, "$CACHE_NAME.ok")
         val expectedLen = try {
             context.assets.openFd(MODEL).use { it.length }
-        } catch (_: Exception) {
-            -1L
-        }
+        } catch (_: Exception) { -1L }
         val ready = dst.exists() && dst.length() > 1024L &&
             if (expectedLen > 0L) dst.length() == expectedLen else marker.exists()
         if (ready) return dst
@@ -91,7 +82,6 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         return tmp
     }
 
-    /** Tek iş parçacığından (visionThread) çağır; ilk hamlede donmayı önler. */
     fun warmup() {
         if (session.isInitialized()) return
         try {
@@ -101,8 +91,7 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
             buffer.rewind()
             val input = OnnxTensor.createTensor(env, buffer, longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong()))
             try {
-                val out = sess.run(mapOf(inputName to input))
-                out.close()
+                sess.run(mapOf(inputName to input)).close()
             } finally {
                 input.close()
             }
@@ -112,34 +101,75 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         }
     }
 
-    fun recognize(f: Frame, r: BoardRect): Reading {
-        val t0 = SystemClock.elapsedRealtime()
-        val safeSize = minOf(r.size, f.width, f.height).coerceAtLeast(1)
-        val x = (r.x - f.originX).coerceIn(0, (f.width - safeSize).coerceAtLeast(0))
-        val y = (r.y - f.originY).coerceIn(0, (f.height - safeSize).coerceAtLeast(0))
+    /** Alt-piksel BoardRect üzerinden Bitmap kopyası olmadan doğrudan tensor buffer'a bilinear yazım. */
+    private fun fillTensorBilinear(f: Frame, r: BoardRect) {
+        val maxX = (f.width - 1).toFloat()
+        val maxY = (f.height - 1).toFloat()
+        val startX = r.fx - f.originX
+        val startY = r.fy - f.originY
+        val stepX = r.fWidth / SIZE
+        val stepY = r.fHeight / SIZE
 
-        var cb = cropBmp
-        if (cb == null || cb.isRecycled || cb.width != safeSize) {
-            cb?.takeIf { !it.isRecycled }?.recycle()
-            cb = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
-            cropBmp = cb
+        for (dx in 0 until SIZE) {
+            val sx = (startX + (dx + 0.5f) * stepX - 0.5f).coerceIn(0f, maxX)
+            val ix = sx.toInt()
+            x0Lut[dx] = ix
+            x1Lut[dx] = if (ix + 1 < f.width) ix + 1 else ix
+            wxLut[dx] = sx - ix
         }
-        cb.setPixels(f.pixels, y * f.width + x, f.width, 0, 0, safeSize, safeSize)
-        srcRect.set(0, 0, safeSize, safeSize)
-        scaledCanvas.drawBitmap(cb, srcRect, dstRect, blitPaint)
-        scaledBmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
         val plane = SIZE * SIZE
         val plane2 = plane * 2
-        for (i in 0 until plane) {
-            val p = pixels[i]
-            tensorData[i] = lutR[(p shr 16) and 255]
-            tensorData[plane + i] = lutG[(p shr 8) and 255]
-            tensorData[plane2 + i] = lutB[p and 255]
+        val pixels = f.pixels
+        val fw = f.width
+
+        for (dy in 0 until SIZE) {
+            val sy = (startY + (dy + 0.5f) * stepY - 0.5f).coerceIn(0f, maxY)
+            val y0 = sy.toInt()
+            val y1 = if (y0 + 1 < f.height) y0 + 1 else y0
+            val wy = sy - y0
+            val iwy = 1f - wy
+            val row0 = y0 * fw
+            val row1 = y1 * fw
+            val dstRow = dy * SIZE
+
+            for (dx in 0 until SIZE) {
+                val x0 = x0Lut[dx]
+                val x1 = x1Lut[dx]
+                val wx = wxLut[dx]
+                val iwx = 1f - wx
+
+                val w00 = iwx * iwy
+                val w10 = wx * iwy
+                val w01 = iwx * wy
+                val w11 = wx * wy
+
+                val p00 = pixels[row0 + x0]
+                val p10 = pixels[row0 + x1]
+                val p01 = pixels[row1 + x0]
+                val p11 = pixels[row1 + x1]
+
+                val rf = ((p00 shr 16) and 255) * w00 + ((p10 shr 16) and 255) * w10 +
+                    ((p01 shr 16) and 255) * w01 + ((p11 shr 16) and 255) * w11
+                val gf = ((p00 shr 8) and 255) * w00 + ((p10 shr 8) and 255) * w10 +
+                    ((p01 shr 8) and 255) * w01 + ((p11 shr 8) and 255) * w11
+                val bf = (p00 and 255) * w00 + (p10 and 255) * w10 +
+                    (p01 and 255) * w01 + (p11 and 255) * w11
+
+                val outIdx = dstRow + dx
+                tensorData[outIdx] = rf * scaleR + biasR
+                tensorData[plane + outIdx] = gf * scaleG + biasG
+                tensorData[plane2 + outIdx] = bf * scaleB + biasB
+            }
         }
         buffer.rewind()
         buffer.put(tensorData)
         buffer.rewind()
+    }
+
+    fun recognize(f: Frame, r: BoardRect): Reading {
+        val t0 = SystemClock.elapsedRealtime()
+        fillTensorBilinear(f, r)
 
         val sess = session.value
         val inputName = sess.inputNames.firstOrNull() ?: "image"
@@ -155,7 +185,7 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
                     "Beklenmeyen logits boyutu: ${logits.size}x${logits.firstOrNull()?.size}"
                 }
                 val dt = SystemClock.elapsedRealtime() - t0
-                if (latencyLogs < 3 || dt > 1500L) {
+                if (latencyLogs < 3 || dt > 1200L) {
                     latencyLogs++
                     AppLog.i("ONNX süre=${dt}ms")
                 }
@@ -187,8 +217,8 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         if (norm < 1e-3) return@runCatching null
         val a = abs(deg)
         when {
-            a >= 120.0 -> true
-            a <= 60.0 -> false
+            a >= 115.0 -> true
+            a <= 65.0 -> false
             else -> null
         }
     }.onFailure {
@@ -209,8 +239,5 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
 
     override fun close() {
         if (session.isInitialized()) session.value.close()
-        cropBmp?.takeIf { !it.isRecycled }?.recycle()
-        cropBmp = null
-        if (!scaledBmp.isRecycled) scaledBmp.recycle()
     }
 }

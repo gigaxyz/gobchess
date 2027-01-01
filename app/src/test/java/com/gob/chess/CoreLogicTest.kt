@@ -1,24 +1,26 @@
 package com.gob.chess
 
+import com.github.bhlangonijr.chesslib.Board
 import com.gob.chess.core.GameTracker
 import com.gob.chess.core.PositionDecoder
 import com.gob.chess.vision.BoardLocator
 import com.gob.chess.vision.Frame
+import com.gob.chess.vision.OneEuroFilter
 import com.gob.chess.vision.SquareAnalyzer
 import com.gob.chess.vision.TemplateCache
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class CoreLogicTest {
 
-    private fun startProbs(): Array<FloatArray> {
-        val s = PositionDecoder.START
-        return Array(64) { sq ->
-            val idx = PositionDecoder.CLASSES.indexOf(s[sq])
-            FloatArray(13) { i -> if (i == idx) 0.99f else 0.01f / 12f }
-        }
+    private fun probsOf(placement: String): Array<FloatArray> = Array(64) { sq ->
+        val idx = PositionDecoder.CLASSES.indexOf(placement[sq])
+        FloatArray(13) { i -> if (i == idx) 0.99f else 0.01f / 12f }
     }
+
+    private fun startProbs(): Array<FloatArray> = probsOf(PositionDecoder.START)
 
     @Test
     fun trackerMaintainsContinuousMoveChainAndUndo() {
@@ -52,6 +54,53 @@ class CoreLogicTest {
     }
 
     @Test
+    fun trackerHandlesEnPassantFastMove() {
+        val fen = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3"
+        val tracker = GameTracker()
+        val init = tracker.accept(probsOf(PositionDecoder.expand(fen)), null, BooleanArray(64), true, true)
+        assertTrue(init is GameTracker.Update.Position)
+
+        // e5 (sq 28) -> d6 (sq 19), d5 (sq 27) boşalır
+        val diff = SquareAnalyzer.PieceDiff(
+            diffCount = IntArray(64).apply { this[28] = 18; this[19] = 18; this[27] = 18 },
+            occA = FloatArray(64).apply { this[28] = 0.35f; this[27] = 0.35f },
+            occB = FloatArray(64).apply { this[19] = 0.35f },
+            edgeSumA = IntArray(64).apply { this[28] = 14; this[27] = 14 },
+            edgeSumB = IntArray(64).apply { this[19] = 14 },
+            bodyLumA = FloatArray(64).apply { this[28] = 220f },
+            bodyLumB = FloatArray(64).apply { this[19] = 215f },
+            bodyCountA = IntArray(64).apply { this[28] = 12 },
+            bodyCountB = IntArray(64).apply { this[19] = 12 }
+        )
+        val res = tracker.tryFastMove(diff)
+        assertTrue("Beklenen FAST-EP Position, gelen: $res", res is GameTracker.Update.Position)
+        val pos = res as GameTracker.Update.Position
+        assertEquals("FAST-EP", pos.source)
+        assertTrue(pos.posCmd.endsWith("e5d6"))
+    }
+
+    @Test
+    fun positionDecoderPrunesAndFindsPromotionAndCastle() {
+        // Rok testi (e1g1 + h1f1)
+        val castleFen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"
+        val castleBoard = Board().also { it.loadFromFen(castleFen) }
+        val afterCastle = "r3k2r/8/8/8/8/8/8/R4RK1"
+        val chCastle = BooleanArray(64).apply {
+            this[60] = true; this[61] = true; this[62] = true; this[63] = true
+        }
+        val castleMoves = requireNotNull(PositionDecoder.decode(castleBoard, probsOf(PositionDecoder.expand(afterCastle)), chCastle))
+        assertEquals(listOf("e1g1"), castleMoves.map { it.toString().lowercase() })
+
+        // Terfi testi (a7a8q)
+        val promoFen = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"
+        val promoBoard = Board().also { it.loadFromFen(promoFen) }
+        val afterPromo = "Q3k3/8/8/8/8/8/8/4K3"
+        val chPromo = BooleanArray(64).apply { this[8] = true; this[0] = true }
+        val promoMoves = requireNotNull(PositionDecoder.decode(promoBoard, probsOf(PositionDecoder.expand(afterPromo)), chPromo))
+        assertEquals(listOf("a7a8q"), promoMoves.map { it.toString().lowercase() })
+    }
+
+    @Test
     fun locatorFindsSyntheticCheckerboard() {
         val w = 400; val h = 400
         val px = IntArray(w * h) { 0xFF101820.toInt() }
@@ -64,9 +113,22 @@ class CoreLogicTest {
             }
         }
         val found = requireNotNull(BoardLocator.locate(Frame(px, w, h)))
-        assertEquals(x0.toFloat(), found.x.toFloat(), 6f)
-        assertEquals(y0.toFloat(), found.y.toFloat(), 6f)
-        assertEquals(size.toFloat(), found.size.toFloat(), 6f)
+        assertEquals(x0.toFloat(), found.fx, 3f)
+        assertEquals(y0.toFloat(), found.fy, 3f)
+        assertEquals(size.toFloat(), found.fWidth, 3f)
+        assertEquals(size.toFloat(), found.fHeight, 3f)
+        assertTrue(found.isLightTheme)
+    }
+
+    @Test
+    fun oneEuroFilterSmoothsJitterAndTracksFastJump() {
+        val f = OneEuroFilter(minCutoff = 0.70, beta = 0.16)
+        val first = f.filter(100.0, 0L)
+        assertEquals(100.0, first, 1e-6)
+        val jitter = f.filter(101.0, 100L)
+        assertTrue("1px titreme sönümlenmeli: $jitter", abs(jitter - 100.0) < 0.75)
+        val jump = f.filter(160.0, 200L)
+        assertTrue("Hızlı sıçrama yakalanmalı: $jump", jump > 135.0)
     }
 
     @Test

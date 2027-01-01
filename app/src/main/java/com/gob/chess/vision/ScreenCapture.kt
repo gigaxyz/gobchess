@@ -2,6 +2,10 @@ package com.gob.chess.vision
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
@@ -15,6 +19,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class ScreenCapture(
     private val service: AccessibilityService,
@@ -28,6 +33,13 @@ class ScreenCapture(
 
     private var roiBuf = IntArray(0)
     private var fullBuf = IntArray(0)
+    private var roiScaledBmp: Bitmap? = null
+    private var roiScaledCanvas: Canvas? = null
+    private val srcRect = Rect()
+    private val dstRect = Rect()
+    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
 
     fun cancel() {
         requestSeq.incrementAndGet()
@@ -35,6 +47,13 @@ class ScreenCapture(
         frameCb = null
         pendingTask?.let { main.removeCallbacks(it) }
         pendingTask = null
+    }
+
+    fun release() {
+        cancel()
+        roiScaledBmp?.takeIf { !it.isRecycled }?.recycle()
+        roiScaledBmp = null
+        roiScaledCanvas = null
     }
 
     fun capture(
@@ -51,7 +70,7 @@ class ScreenCapture(
         pendingTask = null
 
         if (Build.VERSION.SDK_INT >= 34) {
-            val win = pickTargetWindow()
+            val win = pickTargetWindow(roi)
             if (win != null) {
                 val bounds = Rect().also { win.getBoundsInScreen(it) }
                 try {
@@ -108,7 +127,7 @@ class ScreenCapture(
         choreo.postFrameCallback(cb)
     }
 
-    private fun pickTargetWindow(): AccessibilityWindowInfo? {
+    private fun pickTargetWindow(roi: BoardRect?): AccessibilityWindowInfo? {
         val myPkg = service.packageName
         val tmp = Rect()
         val candidates = service.windows.filter { win ->
@@ -116,9 +135,27 @@ class ScreenCapture(
             val pkg = runCatching { win.root?.packageName?.toString() }.getOrNull()
             if (pkg == myPkg) return@filter false
             win.getBoundsInScreen(tmp)
-            tmp.width() >= 240 && tmp.height() >= 240
+            tmp.width() >= 220 && tmp.height() >= 220
         }
         if (candidates.isEmpty()) return null
+
+        // Kilitli ROI varsa merkezini kapsayan pencereye öncelik ver (split-screen / popup koruması).
+        if (roi != null) {
+            val rcx = roi.centerX.toInt()
+            val rcy = roi.centerY.toInt()
+            val containing = candidates.filter { w ->
+                w.getBoundsInScreen(tmp)
+                tmp.contains(rcx, rcy)
+            }
+            if (containing.size == 1) return containing[0]
+            if (containing.size > 1) {
+                return containing.firstOrNull { it.isActive } ?: containing.maxByOrNull { w ->
+                    w.getBoundsInScreen(tmp)
+                    tmp.width().toLong() * tmp.height().toLong()
+                }
+            }
+        }
+
         val largest = candidates.maxByOrNull { w ->
             w.getBoundsInScreen(tmp)
             tmp.width().toLong() * tmp.height().toLong()
@@ -197,6 +234,19 @@ class ScreenCapture(
         return fresh
     }
 
+    private fun ensureRoiCanvas(mw: Int, mh: Int): Pair<Bitmap, Canvas> {
+        val cur = roiScaledBmp
+        if (cur != null && !cur.isRecycled && cur.width == mw && cur.height == mh) {
+            return cur to roiScaledCanvas!!
+        }
+        cur?.takeIf { !it.isRecycled }?.recycle()
+        val created = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(created)
+        roiScaledBmp = created
+        roiScaledCanvas = canvas
+        return created to canvas
+    }
+
     private fun convert(
         result: AccessibilityService.ScreenshotResult,
         bounds: Rect?,
@@ -222,34 +272,32 @@ class ScreenCapture(
                 val sx = sw.width.toFloat() / logicalW
                 val sy = sw.height.toFloat() / logicalH
 
-                // Hızlı yol: kilitli tahta karesi (+16px pay) varsa sadece o bölgeyi çıkar
+                // Hızlı yol: kilitli tahta karesi (+20px pay)
                 if (roi != null && abs(sx - sy) < 0.05f) {
-                    val margin = 16
-                    val mx = (roi.x - margin).coerceAtLeast(originLeft)
-                    val my = (roi.y - margin).coerceAtLeast(originTop)
-                    val mr = (roi.x + roi.size + margin).coerceAtMost(originLeft + logicalW)
-                    val mb = (roi.y + roi.size + margin).coerceAtMost(originTop + logicalH)
+                    val margin = 20
+                    val mx = (roi.fx.toInt() - margin).coerceAtLeast(originLeft)
+                    val my = (roi.fy.toInt() - margin).coerceAtLeast(originTop)
+                    val mr = (roi.right.roundToInt() + margin).coerceAtMost(originLeft + logicalW)
+                    val mb = (roi.bottom.roundToInt() + margin).coerceAtMost(originTop + logicalH)
                     val mw = mr - mx
                     val mh = mb - my
-                    val bx = ((mx - originLeft) * sx).toInt()
-                    val by = ((my - originTop) * sy).toInt()
-                    val bw = (mw * sx).toInt()
-                    val bh = (mh * sy).toInt()
-                    if (mw >= roi.size && mh >= roi.size &&
-                        bx >= 0 && by >= 0 && bw >= 64 && bh >= 64 &&
-                        bx + bw <= sw.width && by + bh <= sw.height
-                    ) {
+                    val bx = ((mx - originLeft) * sx).roundToInt().coerceIn(0, (sw.width - 1).coerceAtLeast(0))
+                    val by = ((my - originTop) * sy).roundToInt().coerceIn(0, (sw.height - 1).coerceAtLeast(0))
+                    val bw = (mw * sx).roundToInt().coerceIn(1, sw.width - bx)
+                    val bh = (mh * sy).roundToInt().coerceIn(1, sw.height - by)
+
+                    if (mw >= roi.size && mh >= roi.size && bw >= 64 && bh >= 64) {
                         if (abs(sx - 1f) < 0.01f && abs(sy - 1f) < 0.01f) {
                             val buf = acquireBuffer(bw * bh, isRoi = true, keepCopy = keepCopy)
                             sw.getPixels(buf, 0, bw, bx, by, bw, bh)
                             return Frame(buf, bw, bh, originLeft + bx, originTop + by)
                         } else {
-                            val crop = Bitmap.createBitmap(sw, bx, by, bw, bh)
-                            val scaled = Bitmap.createScaledBitmap(crop, mw, mh, true)
-                            if (crop !== sw && crop !== scaled) crop.recycle()
+                            val (dstBmp, canvas) = ensureRoiCanvas(mw, mh)
+                            srcRect.set(bx, by, bx + bw, by + bh)
+                            dstRect.set(0, 0, mw, mh)
+                            canvas.drawBitmap(sw, srcRect, dstRect, blitPaint)
                             val buf = acquireBuffer(mw * mh, isRoi = true, keepCopy = keepCopy)
-                            scaled.getPixels(buf, 0, mw, 0, 0, mw, mh)
-                            if (scaled !== sw) scaled.recycle()
+                            dstBmp.getPixels(buf, 0, mw, 0, 0, mw, mh)
                             return Frame(buf, mw, mh, mx, my)
                         }
                     }

@@ -1,10 +1,7 @@
 package com.gob.chess.ui
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Typeface
+import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
@@ -14,15 +11,15 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.gob.chess.vision.BoardRect
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 
-/**
- * Etkileşimli 8x8 ızgara kalibrasyonu: tahta üzerinde şeffaf pencere açar,
- * sürükleme + 4 köşeden kare boyutlandırma + tek tuşla otomatik oturtma sunar.
- */
 class CalibrationOverlay(
     ctx: Context,
     initial: BoardRect,
+    private val calBitmap: Bitmap? = null,
+    private val bitmapOriginX: Int = 0,
+    private val bitmapOriginY: Int = 0,
     private val onAutoSnap: (BoardRect) -> Unit,
     private val onResetAuto: () -> Unit,
     private val onConfirm: (BoardRect) -> Unit,
@@ -39,6 +36,10 @@ class CalibrationOverlay(
     private var dragOriginRect = initial
     private var anchorX = 0f
     private var anchorY = 0f
+    private var activeCornerX = 0f
+    private var activeCornerY = 0f
+    private var fineStep = 1
+    private var showNudge = false
 
     private val dimPaint = Paint().apply { color = 0x99000000.toInt() }
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -66,50 +67,112 @@ class CalibrationOverlay(
         style = Paint.Style.FILL
     }
 
-    private val bar: LinearLayout
+    // 2.5× köşe büyüteci (loupe) ön-tahsisli nesneleri
+    private val loupeClipPath = Path()
+    private val loupeSrc = Rect()
+    private val loupeDst = RectF()
+    private val loupeBmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val loupeRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * dp
+        color = 0xFF4ADE80.toInt()
+    }
+    private val loupeCrossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * dp
+        color = 0xEE4ADE80.toInt()
+    }
+    private val loupeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF0B1218.toInt()
+        style = Paint.Style.FILL
+    }
+
+    private val panel: LinearLayout
+    private lateinit var nudgeRow: LinearLayout
+    private lateinit var stepBtn: TextView
 
     init {
         setWillNotDraw(false)
-        bar = buildToolbar(ctx)
+        panel = buildPanel(ctx)
         addView(
-            bar,
+            panel,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         )
-        post { positionToolbar() }
+        post { positionPanel() }
     }
 
     fun setBoardRect(r: BoardRect) {
-        rect = r
+        rect = BoardRect(
+            x = r.x, y = r.y, size = r.size,
+            fx = r.x.toFloat(), fy = r.y.toFloat(),
+            fWidth = r.size.toFloat(), fHeight = r.size.toFloat(),
+            rmsePx = r.rmsePx, isLightTheme = r.isLightTheme
+        )
         invalidate()
-        positionToolbar()
+        positionPanel()
     }
 
-    private fun buildToolbar(ctx: Context): LinearLayout {
+    private fun screenBounds(): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        val w = if (width > 0) width else dm.widthPixels
+        val h = if (height > 0) height else dm.heightPixels
+        return w.coerceAtLeast(180) to h.coerceAtLeast(180)
+    }
+
+    private fun nudge(dx: Int, dy: Int, dSize: Int = 0) {
+        val (sw, sh) = screenBounds()
+        val maxSide = min(sw, sh).coerceAtLeast(180)
+        val newSize = (rect.size + dSize).coerceIn(180, maxSide)
+        val nx = (rect.x + dx).coerceIn(0, (sw - newSize).coerceAtLeast(0))
+        val ny = (rect.y + dy).coerceIn(0, (sh - newSize).coerceAtLeast(0))
+        rect = BoardRect(
+            x = nx, y = ny, size = newSize,
+            fx = nx.toFloat(), fy = ny.toFloat(),
+            fWidth = newSize.toFloat(), fHeight = newSize.toFloat()
+        )
+        invalidate()
+        positionPanel()
+    }
+
+    private fun buildPanel(ctx: Context): LinearLayout {
         fun px(v: Int) = (v * dp).toInt()
         fun pill(text: String, bg: Int, fg: Int, bold: Boolean = false, click: () -> Unit) = TextView(ctx).apply {
             this.text = text
-            textSize = 13f
+            textSize = 12.5f
             setTextColor(fg)
             if (bold) typeface = Typeface.DEFAULT_BOLD
-            setPadding(px(12), px(8), px(12), px(8))
+            setPadding(px(10), px(7), px(10), px(7))
             background = GradientDrawable().apply {
                 setColor(bg)
-                cornerRadius = 10f * dp
+                cornerRadius = 9f * dp
             }
             setOnClickListener { click() }
         }
 
-        return LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(8), px(8), px(8), px(8))
+        val container = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(px(8), px(7), px(8), px(7))
             background = GradientDrawable().apply {
                 setColor(0xF00D1218.toInt())
                 cornerRadius = 14f * dp
                 setStroke(px(1).coerceAtLeast(1), 0xFF2B3543.toInt())
             }
-            val gap = px(6)
+        }
+
+        val gap = px(5)
+        val topBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             addView(pill("Oto", 0xFF1E293B.toInt(), 0xFFE2E8F0.toInt()) { onAutoSnap(rect) })
+            addView(
+                pill("İnce", 0xFF1E293B.toInt(), 0xFF93C5FD.toInt()) {
+                    showNudge = !showNudge
+                    nudgeRow.visibility = if (showNudge) View.VISIBLE else View.GONE
+                    post { positionPanel() }
+                },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap }
+            )
             addView(
                 pill("Sıfırla", 0xFF1E293B.toInt(), 0xFF94A3B8.toInt()) { onResetAuto() },
                 LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap }
@@ -119,16 +182,43 @@ class CalibrationOverlay(
                 LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap }
             )
             addView(
-                pill("✓ Onayla", 0xFF16A34A.toInt(), Color.WHITE, bold = true) { onConfirm(rect) },
+                pill("✓", 0xFF16A34A.toInt(), Color.WHITE, bold = true) { onConfirm(rect) },
                 LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap }
             )
         }
+
+        stepBtn = pill("${fineStep}px", 0xFF0F2942.toInt(), 0xFF7DD3FC.toInt(), bold = true) {
+            fineStep = if (fineStep == 1) 4 else 1
+            stepBtn.text = "${fineStep}px"
+        }
+
+        nudgeRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            addView(pill("←", 0xFF1E293B.toInt(), Color.WHITE) { nudge(-fineStep, 0) })
+            addView(pill("↑", 0xFF1E293B.toInt(), Color.WHITE) { nudge(0, -fineStep) },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap })
+            addView(pill("↓", 0xFF1E293B.toInt(), Color.WHITE) { nudge(0, fineStep) },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap })
+            addView(pill("→", 0xFF1E293B.toInt(), Color.WHITE) { nudge(fineStep, 0) },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap })
+            addView(pill("−", 0xFF1E293B.toInt(), 0xFFFCA5A5.toInt()) { nudge(0, 0, -fineStep * 2) },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap })
+            addView(pill("+", 0xFF1E293B.toInt(), 0xFF86EFAC.toInt()) { nudge(0, 0, fineStep * 2) },
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap })
+            addView(stepBtn, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = gap })
+        }
+
+        container.addView(topBar)
+        container.addView(nudgeRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = px(6) })
+        return container
     }
 
-    private fun positionToolbar() {
-        val barH = if (bar.height > 0) bar.height else (52 * dp).toInt()
-        val margin = (14 * dp).toInt()
-        val topSafe = (42 * dp).toInt()
+    private fun positionPanel() {
+        val barH = if (panel.height > 0) panel.height else (54 * dp).toInt()
+        val margin = (12 * dp).toInt()
+        val topSafe = (36 * dp).toInt()
         val rTop = rect.y - origin[1]
         val rBot = rTop + rect.size
         val h = if (height > 0) height else resources.displayMetrics.heightPixels
@@ -137,7 +227,7 @@ class CalibrationOverlay(
             rBot + barH + margin <= h - margin -> rBot + margin
             else -> topSafe
         }
-        bar.translationY = y.toFloat()
+        panel.translationY = y.toFloat()
     }
 
     override fun onDraw(c: Canvas) {
@@ -145,15 +235,15 @@ class CalibrationOverlay(
         c.save()
         c.translate(-origin[0].toFloat(), -origin[1].toFloat())
 
-        val dm = resources.displayMetrics
-        val sw = maxOf(width, dm.widthPixels) + origin[0] + 100f
-        val sh = maxOf(height, dm.heightPixels) + origin[1] + 100f
+        val (vw, vh) = screenBounds()
+        val sw = vw + origin[0] + 100f
+        val sh = vh + origin[1] + 100f
         val l = rect.x.toFloat()
         val t = rect.y.toFloat()
         val r = l + rect.size
         val b = t + rect.size
 
-        // Şeffaf pencere dışını karart (PorterDuff.CLEAR yerine 4 temiz dikdörtgen)
+        // Şeffaf pencere dışını karart
         c.drawRect(origin[0].toFloat(), origin[1].toFloat(), sw, t, dimPaint)
         c.drawRect(origin[0].toFloat(), b, sw, sh, dimPaint)
         c.drawRect(origin[0].toFloat(), t, l, b, dimPaint)
@@ -176,20 +266,62 @@ class CalibrationOverlay(
 
         val dr = 9 * dp
         val ir = 4.5f * dp
-        val corners = arrayOf(l to t, r to t, l to b, r to b)
-        for ((cx, cy) in corners) {
-            c.drawCircle(cx, cy, dr, handleBgPaint)
-            c.drawCircle(cx, cy, ir, handleDotPaint)
+        c.drawCircle(l, t, dr, handleBgPaint); c.drawCircle(l, t, ir, handleDotPaint)
+        c.drawCircle(r, t, dr, handleBgPaint); c.drawCircle(r, t, ir, handleDotPaint)
+        c.drawCircle(l, b, dr, handleBgPaint); c.drawCircle(l, b, ir, handleDotPaint)
+        c.drawCircle(r, b, dr, handleBgPaint); c.drawCircle(r, b, ir, handleDotPaint)
+
+        // Köşe sürüklenirken 2.5× büyüteç merceği göster
+        if (mode in 2..5 && calBitmap != null && !calBitmap.isRecycled) {
+            drawLoupe(c, activeCornerX, activeCornerY, calBitmap, vw, vh)
         }
         c.restore()
+    }
+
+    private fun drawLoupe(c: Canvas, cx: Float, cy: Float, bmp: Bitmap, vw: Int, vh: Int) {
+        val radius = 52f * dp
+        val zoom = 2.5f
+        val srcHalf = (radius / zoom).roundToInt().coerceAtLeast(12)
+        val bx = (cx - bitmapOriginX).roundToInt()
+        val by = (cy - bitmapOriginY).roundToInt()
+
+        val lx = (origin[0] + vw * 0.5f).let { mid ->
+            if (cx < mid) (cx + radius + 28f * dp).coerceAtMost(origin[0] + vw - radius - 8f * dp)
+            else (cx - radius - 28f * dp).coerceAtLeast(origin[0] + radius + 8f * dp)
+        }
+        val ly = (cy - radius - 48f * dp).let { above ->
+            if (above - radius >= origin[1] + 24f * dp) above
+            else (cy + radius + 48f * dp).coerceAtMost(origin[1] + vh - radius - 16f * dp)
+        }
+
+        val sl = (bx - srcHalf).coerceIn(0, (bmp.width - 1).coerceAtLeast(0))
+        val st = (by - srcHalf).coerceIn(0, (bmp.height - 1).coerceAtLeast(0))
+        val sr = (bx + srcHalf).coerceIn(sl + 1, bmp.width)
+        val sb = (by + srcHalf).coerceIn(st + 1, bmp.height)
+
+        loupeSrc.set(sl, st, sr, sb)
+        loupeDst.set(lx - radius, ly - radius, lx + radius, ly + radius)
+
+        c.drawCircle(lx, ly, radius + 2f * dp, loupeBgPaint)
+        c.save()
+        loupeClipPath.reset()
+        loupeClipPath.addCircle(lx, ly, radius, Path.Direction.CW)
+        c.clipPath(loupeClipPath)
+        c.drawBitmap(bmp, loupeSrc, loupeDst, loupeBmpPaint)
+        // Kılavuz artı işareti
+        c.drawLine(lx - radius * 0.45f, ly, lx + radius * 0.45f, ly, loupeCrossPaint)
+        c.drawLine(lx, ly - radius * 0.45f, lx, ly + radius * 0.45f, loupeCrossPaint)
+        c.restore()
+        c.drawCircle(lx, ly, radius, loupeRingPaint)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val x = e.rawX
         val y = e.rawY
-        val dm = resources.displayMetrics
+        val (sw, sh) = screenBounds()
         val minSize = 180f
-        val maxSide = maxOf(dm.widthPixels, 180).toFloat()
+        // Yatay ve dikey ekranda daima tahtayı görünür sınırlar içinde tut
+        val maxSide = min(sw, sh).coerceAtLeast(180).toFloat()
         val hit = 44 * dp
 
         when (e.actionMasked) {
@@ -206,21 +338,26 @@ class CalibrationOverlay(
                 }
                 dragStartX = x; dragStartY = y; dragOriginRect = rect
                 when (mode) {
-                    2 -> { anchorX = r; anchorY = b }
-                    3 -> { anchorX = l; anchorY = b }
-                    4 -> { anchorX = r; anchorY = t }
-                    5 -> { anchorX = l; anchorY = t }
+                    2 -> { anchorX = r; anchorY = b; activeCornerX = l; activeCornerY = t }
+                    3 -> { anchorX = l; anchorY = b; activeCornerX = r; activeCornerY = t }
+                    4 -> { anchorX = r; anchorY = t; activeCornerX = l; activeCornerY = b }
+                    5 -> { anchorX = l; anchorY = t; activeCornerX = r; activeCornerY = b }
                 }
+                invalidate()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 when (mode) {
                     1 -> {
                         val nx = (dragOriginRect.x + (x - dragStartX)).roundToInt()
-                            .coerceIn(0, (dm.widthPixels - rect.size).coerceAtLeast(0))
+                            .coerceIn(0, (sw - rect.size).coerceAtLeast(0))
                         val ny = (dragOriginRect.y + (y - dragStartY)).roundToInt()
-                            .coerceIn(0, (dm.heightPixels - rect.size).coerceAtLeast(0))
-                        rect = BoardRect(nx, ny, rect.size)
+                            .coerceIn(0, (sh - rect.size).coerceAtLeast(0))
+                        rect = BoardRect(
+                            x = nx, y = ny, size = rect.size,
+                            fx = nx.toFloat(), fy = ny.toFloat(),
+                            fWidth = rect.size.toFloat(), fHeight = rect.size.toFloat()
+                        )
                     }
                     2, 3, 4, 5 -> {
                         val dx = when (mode) { 2, 4 -> anchorX - x; else -> x - anchorX }
@@ -228,21 +365,26 @@ class CalibrationOverlay(
                         val rawSize = maxOf(dx, dy).coerceIn(minSize, maxSide)
                         val nx = when (mode) { 2, 4 -> (anchorX - rawSize).roundToInt(); else -> anchorX.roundToInt() }
                         val ny = when (mode) { 2, 3 -> (anchorY - rawSize).roundToInt(); else -> anchorY.roundToInt() }
-                        val clampedSize = rawSize.roundToInt()
-                            .coerceAtMost(dm.widthPixels)
-                            .coerceAtMost(dm.heightPixels)
-                        val cx = nx.coerceIn(0, (dm.widthPixels - clampedSize).coerceAtLeast(0))
-                        val cy = ny.coerceIn(0, (dm.heightPixels - clampedSize).coerceAtLeast(0))
-                        rect = BoardRect(cx, cy, clampedSize)
+                        val clampedSize = rawSize.roundToInt().coerceIn(180, maxSide.toInt())
+                        val cx = nx.coerceIn(0, (sw - clampedSize).coerceAtLeast(0))
+                        val cy = ny.coerceIn(0, (sh - clampedSize).coerceAtLeast(0))
+                        rect = BoardRect(
+                            x = cx, y = cy, size = clampedSize,
+                            fx = cx.toFloat(), fy = cy.toFloat(),
+                            fWidth = clampedSize.toFloat(), fHeight = clampedSize.toFloat()
+                        )
+                        activeCornerX = when (mode) { 2, 4 -> cx.toFloat(); else -> (cx + clampedSize).toFloat() }
+                        activeCornerY = when (mode) { 2, 3 -> cy.toFloat(); else -> (cy + clampedSize).toFloat() }
                     }
                     else -> return true
                 }
                 invalidate()
-                positionToolbar()
+                positionPanel()
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mode = 0
+                invalidate()
                 return true
             }
         }

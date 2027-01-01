@@ -5,12 +5,14 @@ import com.github.bhlangonijr.chesslib.move.Move
 import com.gob.chess.util.AppLog
 import com.gob.chess.vision.SquareAnalyzer
 import kotlin.math.abs
+import kotlin.math.hypot
 
 class GameTracker {
 
     private companion object {
         const val START_FULL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
         const val MAX_CHAIN_MOVES = 160
+        const val MAX_CENTROID_OFFSET = 2.8f
     }
 
     sealed class Update {
@@ -103,8 +105,8 @@ class GameTracker {
     private fun sqName(i: Int) = "${'a' + (i % 8)}${'8' - (i / 8)}"
 
     /**
-     * Kenar-enerjili hızlı optik doğrulama: temiz 2-kare hamle/alış ve 4-kare rok hareketlerini
-     * ilk karede (~1-2 ms) onaylar. Küçük hamle noktalarını yok sayar.
+     * Kenar-enerjili ve kütle merkezi korumalı hızlı optik doğrulama:
+     * normal hamle (2 kare), geçerken alma (3 kare) ve rok (4 kare) hareketlerini ~1 ms'de onaylar.
      */
     fun tryFastMove(diff: SquareAnalyzer.PieceDiff): Update? {
         val current = board ?: return null
@@ -125,27 +127,30 @@ class GameTracker {
                 diff.diffCount[s] <= 14
         }
         if (onlyDots) return Update.Unchanged
-        if (changed.size != 2 && changed.size != 4) return null
+        if (changed.size != 2 && changed.size != 3 && changed.size != 4) return null
 
         var matchedMove: Move? = null
         var matchedFrom = -1
         var matchedTo = -1
         var matchedCastle = false
+        var matchedEpCap = -1
         var matchedSet: IntArray? = null
 
         for (m in current.legalMoves()) {
             val uci = m.toString().lowercase()
-            if (uci.length != 4) continue
+            if (uci.length != 4) continue // Terfi: şablon/ONNX doğrulaması gerekir
             val from = (7 - (uci[1] - '1')) * 8 + (uci[0] - 'a')
             val to = (7 - (uci[3] - '1')) * 8 + (uci[2] - 'a')
             if (from !in 0..63 || to !in 0..63) continue
             val piece = before[from]
             val isPawn = piece == 'P' || piece == 'p'
-            if (isPawn && (from % 8) != (to % 8) && before[to] == '.') continue
+            val isEp = isPawn && (from % 8) != (to % 8) && before[to] == '.'
+            val epCap = if (isEp) (from / 8) * 8 + (to % 8) else -1
             val isKing = piece == 'K' || piece == 'k'
             val isCastle = isKing && abs((from % 8) - (to % 8)) == 2
 
             val sqs = when {
+                isEp -> intArrayOf(from, to, epCap)
                 isCastle && to == 62 -> intArrayOf(60, 61, 62, 63)
                 isCastle && to == 58 -> intArrayOf(56, 58, 59, 60)
                 isCastle && to == 6 -> intArrayOf(4, 5, 6, 7)
@@ -162,6 +167,7 @@ class GameTracker {
             matchedFrom = from
             matchedTo = to
             matchedCastle = isCastle
+            matchedEpCap = epCap
             matchedSet = sqs
         }
 
@@ -170,14 +176,21 @@ class GameTracker {
 
         val vacated: IntArray
         val filled: IntArray
-        if (matchedCastle) {
-            val rookFrom = when (matchedTo) { 62 -> 63; 58 -> 56; 6 -> 7; else -> 0 }
-            val rookTo = when (matchedTo) { 62 -> 61; 58 -> 59; 6 -> 5; else -> 3 }
-            vacated = intArrayOf(matchedFrom, rookFrom)
-            filled = intArrayOf(matchedTo, rookTo)
-        } else {
-            vacated = intArrayOf(matchedFrom)
-            filled = intArrayOf(matchedTo)
+        when {
+            matchedCastle -> {
+                val rookFrom = when (matchedTo) { 62 -> 63; 58 -> 56; 6 -> 7; else -> 0 }
+                val rookTo = when (matchedTo) { 62 -> 61; 58 -> 59; 6 -> 5; else -> 3 }
+                vacated = intArrayOf(matchedFrom, rookFrom)
+                filled = intArrayOf(matchedTo, rookTo)
+            }
+            matchedEpCap >= 0 -> {
+                vacated = intArrayOf(matchedFrom, matchedEpCap)
+                filled = intArrayOf(matchedTo)
+            }
+            else -> {
+                vacated = intArrayOf(matchedFrom)
+                filled = intArrayOf(matchedTo)
+            }
         }
 
         for (v in vacated) {
@@ -186,8 +199,14 @@ class GameTracker {
         }
         for (f in filled) {
             if (diff.edgeSumB[f] < 7 || diff.occB[f] < 0.13f) return null
+            // Kayma animasyonu ortasında kare merkezinden sapmış taşı onaylama
+            val cxOff = diff.centroidXB[f] - 6.5f
+            val cyOff = diff.centroidYB[f] - 6.5f
+            if (hypot(cxOff, cyOff) > MAX_CENTROID_OFFSET) return null
         }
-        if (!matchedCastle && before[matchedTo] != '.' && diff.diffCount[matchedTo] < 10) return null
+        if (!matchedCastle && matchedEpCap < 0 && before[matchedTo] != '.' && diff.diffCount[matchedTo] < 10) {
+            return null
+        }
         if (!matchedCastle &&
             diff.bodyCountA[matchedFrom] >= 8 && diff.bodyCountB[matchedTo] >= 8 &&
             abs(diff.bodyLumA[matchedFrom] - diff.bodyLumB[matchedTo]) > 105f
@@ -195,11 +214,11 @@ class GameTracker {
         if (sqs.any { diff.diffCount[it] < 5 }) return null
 
         pushMoves(current, listOf(move))
-        safeLog("Hızlı hamle: ${move.toString().lowercase()}")
-        return Update.Position(current.fen, positionCommand(), false, "FAST")
+        val tag = if (matchedEpCap >= 0) "FAST-EP" else "FAST"
+        safeLog("Hızlı hamle ($tag): ${move.toString().lowercase()}")
+        return Update.Position(current.fen, positionCommand(), false, tag)
     }
 
-    /** Şablon önbelleğinden gelen olasılıklarla yalnızca yasal 0/1/2-ply hamleleri kabul eder. */
     fun acceptMovesOnly(
         p: Array<FloatArray>,
         changed: BooleanArray?,

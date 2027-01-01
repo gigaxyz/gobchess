@@ -1,12 +1,16 @@
 package com.gob.chess.util
 
 import android.graphics.PointF
+import com.gob.chess.vision.BoardRect
+import kotlin.math.abs
 
 object BoardGeometry {
     fun squareToScreen(
         square: String,
-        boardLeft: Float, boardTop: Float,
-        boardWidth: Float, boardHeight: Float,
+        boardLeft: Float,
+        boardTop: Float,
+        boardWidth: Float,
+        boardHeight: Float,
         blackAtBottom: Boolean
     ): PointF {
         require(square.length >= 2)
@@ -19,7 +23,13 @@ object BoardGeometry {
         return PointF(boardLeft + (col + 0.5f) * sqW, boardTop + (row + 0.5f) * sqH)
     }
 
+    fun squareToScreen(
+        square: String,
+        rect: BoardRect,
+        blackAtBottom: Boolean
+    ): PointF = squareToScreen(square, rect.fx, rect.fy, rect.fWidth, rect.fHeight, blackAtBottom)
+
     fun isBlackAtBottom(directionDegrees: Float): Boolean {
-        return kotlin.math.abs(directionDegrees) > 100f
+        return abs(directionDegrees) > 100f
     }
 }
