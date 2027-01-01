@@ -51,10 +51,10 @@ object SquareAnalyzer {
             val sy = y0 + (sq / 8) * ch
             for (j in 0 until SAMPLE_N) {
                 val v = (j + 0.5f) / SAMPLE_N * 0.90f + 0.05f
-                val fy = sy + v * ch
+                val fy = sy + v * ch - 0.5f
                 for (i in 0 until SAMPLE_N) {
                     val u = (i + 0.5f) / SAMPLE_N * 0.90f + 0.05f
-                    out[k++] = f.atBilinear(sx + u * cw, fy)
+                    out[k++] = f.atBilinear(sx + u * cw - 0.5f, fy)
                 }
             }
         }

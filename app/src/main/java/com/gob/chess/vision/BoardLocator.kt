@@ -94,6 +94,7 @@ object BoardLocator {
         val cells = backgrounds(f, xFit.origin, yFit.origin, fw, fh)
         val (inl, sep) = classify(cells)
         if (inl < 36 || sep < 16f) return null
+        if (quickInternalEdgeRatio(f, xFit.origin, yFit.origin, fw, fh, sep) < 0.40f) return null
         val rmse = sqrt(0.5f * (xFit.rmse * xFit.rmse + yFit.rmse * yFit.rmse))
         return toRect(f, Fit(1f, xFit.origin, yFit.origin, fw, fh, rmse, isLightTheme(cells)))
     }
@@ -670,7 +671,7 @@ object BoardLocator {
                 }
             }
         }
-        return if (checked > 0) outside.toFloat() / checked else 0.7f
+        return if (checked >= 8) outside.toFloat() / checked else 0.7f
     }
 
     private fun toRect(f: Frame, t: Fit): BoardRect {

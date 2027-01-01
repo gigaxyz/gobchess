@@ -49,11 +49,15 @@ class ScreenCapture(
         pendingTask = null
     }
 
-    fun release() {
-        cancel()
+    fun releaseBitmaps() {
         roiScaledBmp?.takeIf { !it.isRecycled }?.recycle()
         roiScaledBmp = null
         roiScaledCanvas = null
+    }
+
+    fun release() {
+        cancel()
+        releaseBitmaps()
     }
 
     fun capture(
@@ -286,7 +290,7 @@ class ScreenCapture(
                     val bw = (mw * sx).roundToInt().coerceIn(1, sw.width - bx)
                     val bh = (mh * sy).roundToInt().coerceIn(1, sw.height - by)
 
-                    if (mw >= roi.size && mh >= roi.size && bw >= 64 && bh >= 64) {
+                    if (mw >= roi.fWidth - 10f && mh >= roi.fHeight - 10f && bw >= 64 && bh >= 64) {
                         if (abs(sx - 1f) < 0.01f && abs(sy - 1f) < 0.01f) {
                             val buf = acquireBuffer(bw * bh, isRoi = true, keepCopy = keepCopy)
                             sw.getPixels(buf, 0, bw, bx, by, bw, bh)

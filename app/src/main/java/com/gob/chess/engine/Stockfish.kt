@@ -84,8 +84,11 @@ class Stockfish(private val path: String) : AutoCloseable {
         io.execute {
             if (id != generation.get()) return@execute
             val move = try {
-                search(id, "position fen $flippedFen", ms, 1, allowEarlyStop = false, onProgress = null) {}
-                    .firstOrNull()?.move
+                search(
+                    id, "position fen $flippedFen", ms, 1,
+                    allowEarlyStop = false, onProgress = null,
+                    keepIfSmallMultiPv = true
+                ) {}.firstOrNull()?.move
             } catch (e: Exception) {
                 AppLog.w("Tehdit analizi atlandı: ${e.message}")
                 null
@@ -123,16 +126,18 @@ class Stockfish(private val path: String) : AutoCloseable {
         multiPv: Int,
         allowEarlyStop: Boolean,
         onProgress: ((List<EngineLine>, Int, Long) -> Unit)?,
+        keepIfSmallMultiPv: Boolean = false,
         setDepth: (Int) -> Unit
     ): List<EngineLine> {
         val p = process?.takeIf { it.isAlive } ?: start()
         if (id != generation.get()) return emptyList()
         val guard = watchdog.schedule(Runnable { p.destroyForcibly() }, ms + 8000L, TimeUnit.MILLISECONDS)
         try {
-            if (multiPv != lastMultiPv) {
-                send("setoption name MultiPV value $multiPv")
+            val targetMultiPv = if (keepIfSmallMultiPv && lastMultiPv in 1..2) lastMultiPv else multiPv
+            if (targetMultiPv != lastMultiPv) {
+                send("setoption name MultiPV value $targetMultiPv")
                 sync()
-                lastMultiPv = multiPv
+                lastMultiPv = targetMultiPv
             }
             if (id != generation.get()) return emptyList()
             val searchStartMs = System.nanoTime() / 1_000_000L
@@ -195,7 +200,7 @@ class Stockfish(private val path: String) : AutoCloseable {
 
                 if (onProgress != null && id == generation.get() && maxDepth >= 6 && primary != null) {
                     if (emittedMove == null) {
-                        val readyMulti = multiPv <= 1 || found.size >= minOf(multiPv, 2) || elapsed >= 75L
+                        val readyMulti = targetMultiPv <= 1 || found.size >= minOf(targetMultiPv, 2) || elapsed >= 75L
                         if (readyMulti) {
                             emittedMove = primary.move
                             emittedDepth = pDepth
@@ -229,11 +234,12 @@ class Stockfish(private val path: String) : AutoCloseable {
                 }
 
                 // Adaptif erken durdurma (yalnızca kesin skorlarla ve her iki hattın yeterli derinliğinde)
-                if (allowEarlyStop && !earlyStopped && maxDepth >= 9 && elapsed >= minOf(ms.toLong(), 240L) && primary != null) {
+                val minEarlyMs = minOf(ms.toLong(), maxOf(240L, (ms * 0.35).toLong()))
+                if (allowEarlyStop && !earlyStopped && maxDepth >= 9 && elapsed >= minEarlyMs && primary != null) {
                     val mateQuick = primary.mate != null && primary.mate in 1..6 && pDepth >= 10
                     val p2 = found[2]
                     val d2 = slotDepths[2] ?: 0
-                    val clearWin = multiPv >= 2 && p2 != null && d2 >= 9 &&
+                    val clearWin = targetMultiPv >= 2 && p2 != null && d2 >= 9 &&
                         primary.mate == null && p2.mate == null &&
                         primary.cp != null && p2.cp != null &&
                         (primary.cp - p2.cp) >= 220 &&

@@ -29,7 +29,14 @@ object BoardGeometry {
         blackAtBottom: Boolean
     ): PointF = squareToScreen(square, rect.fx, rect.fy, rect.fWidth, rect.fHeight, blackAtBottom)
 
-    fun isBlackAtBottom(directionDegrees: Float): Boolean {
-        return abs(directionDegrees) > 100f
+    fun directionToBlackAtBottom(directionDegrees: Float): Boolean? {
+        val a = abs(directionDegrees)
+        return when {
+            a >= 115f -> true
+            a <= 65f -> false
+            else -> null
+        }
     }
+
+    fun isBlackAtBottom(directionDegrees: Float): Boolean = abs(directionDegrees) >= 115f
 }

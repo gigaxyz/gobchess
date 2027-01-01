@@ -6,6 +6,7 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.os.SystemClock
 import com.gob.chess.util.AppLog
+import com.gob.chess.util.BoardGeometry
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -167,6 +168,7 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
         buffer.rewind()
     }
 
+
     fun recognize(f: Frame, r: BoardRect): Reading {
         val t0 = SystemClock.elapsedRealtime()
         fillTensorBilinear(f, r)
@@ -215,12 +217,7 @@ class PieceRecognizer(private val context: Context) : AutoCloseable {
             AppLog.i("ONNX direction ham=${dir.joinToString(",")} norm=${"%.3f".format(norm)} açı=${deg.toInt()}°")
         }
         if (norm < 1e-3) return@runCatching null
-        val a = abs(deg)
-        when {
-            a >= 115.0 -> true
-            a <= 65.0 -> false
-            else -> null
-        }
+        return@runCatching BoardGeometry.directionToBlackAtBottom(deg.toFloat())
     }.onFailure {
         if (!loggedDir) {
             loggedDir = true

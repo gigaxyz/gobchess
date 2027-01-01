@@ -124,6 +124,17 @@ class TemplateCache {
         }
         if (changed.isEmpty()) return null
 
+        // Terfi hamlelerinde eksik parite şablonu yüzünden yanlış taş (=B/=R) onaylamamak için ONNX'e bırak.
+        val whitePawnLeft = changed.any {
+            it in 8..15 && currentPlacement[it] == 'P' && fenDiff.edgeSumB[it] <= 4 && fenDiff.occB[it] <= 0.09f
+        }
+        val blackPawnLeft = changed.any {
+            it in 48..55 && currentPlacement[it] == 'p' && fenDiff.edgeSumB[it] <= 4 && fenDiff.occB[it] <= 0.09f
+        }
+        if ((whitePawnLeft && changed.any { it in 0..7 }) ||
+            (blackPawnLeft && changed.any { it in 56..63 })
+        ) return null
+
         val sqStride = SquareAnalyzer.SAMPLE_N * SquareAnalyzer.SAMPLE_N
         val out = Array(64) { fenSq ->
             val cls = charIdx[currentPlacement[fenSq].code]

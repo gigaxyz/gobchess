@@ -2,587 +2,537 @@ package com.gob.chess.ui
 
 import android.content.Context
 import android.graphics.*
-import android.os.SystemClock
 import android.view.View
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
-class ArrowOverlay(ctx: Context) : View(ctx) {
+class ArrowOverlay(context: Context) : View(context) {
 
-    data class Arrow(
-        val fromX: Float, val fromY: Float,
-        val toX: Float, val toY: Float,
+    class Arrow(
+        val x1: Float, val y1: Float,
+        val x2: Float, val y2: Float,
         val sqSize: Float,
-        val color: Int = 0xFF22C55E.toInt(),
-        val endColor: Int = 0xFF16A34A.toInt(),
-        val alpha: Int = 225,
-        val isKnight: Boolean = false,
-        val rank: Int = 0, // 0=#1, 1..3=MultiPV, 97=rok kalesi, 98=tehdit, 99=beklenen cevap
+        val color: Int,
+        val endColor: Int? = null,
+        val widthFactor: Float = 1f,
+        val opacity: Float = 0.90f,
+        val laneOffset: Float = 0f,
         val badge: String? = null,
         val dashed: Boolean = false,
-        val laneOffset: Float = 0f,
+        val rank: Int = 1,
         val isCapture: Boolean = false,
-        val promotionLabel: String? = null,
-        val moveKey: String? = null
+        val isCheck: Boolean = false,
+        val isPromotion: Boolean = false
     )
 
-    private val arrows = ArrayList<Arrow>(8)
-    private val dp = ctx.resources.displayMetrics.density
-    private val origin = IntArray(2)
-    private val workPath = Path()
-    private val sqRect = RectF()
-    private val badgeRect = RectF()
-
-    private var lightThemeBoard = true
-    private var captureReticleEnabled = true
-    private var hasBoardBounds = false
-    private var boardLeft = 0f
-    private var boardTop = 0f
-    private var boardRight = 0f
-    private var boardBottom = 0f
-
-    private var lastPrimaryKey: String? = null
+    private val dp = resources.displayMetrics.density
+    private var arrows: List<Arrow> = emptyList()
+    private var appearProgress = 1f
     private var animStart = 0L
-    private var animProgress = 1f
-    private val animDurationMs = 140f
+    private var animFrom = 1f
+    private var pulseStart = 0L
+    private var lightThemeBoard = true
+    private var lastSignature = ""
+    private var currentBoardRect: RectF? = null
 
-    // Önbellekli LinearGradient (onDraw içinde sıfır tahsis)
+    private var cachedGradKey = ""
     private var cachedGrad: LinearGradient? = null
-    private var gradFx = Float.NaN
-    private var gradFy = Float.NaN
-    private var gradTx = Float.NaN
-    private var gradTy = Float.NaN
-    private var gradC1 = 0
-    private var gradC2 = 0
 
-    // Son ok uç konumu (terfi rozeti için)
-    private var lastTipX = 0f
-    private var lastTipY = 0f
-
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x38000000
+    }
     private val casingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeJoin = Paint.Join.ROUND
-        strokeCap = Paint.Cap.ROUND
-        pathEffect = DashPathEffect(floatArrayOf(8f * dp, 5.5f * dp), 0f)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
     }
-    private val sqFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val sqStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val dashedGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val dashedMainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.2f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val haloStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val badgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val badgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * dp
     }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        typeface = Typeface.DEFAULT_BOLD
-        textSize = 9.5f * dp
         textAlign = Paint.Align.CENTER
-    }
-    private val promoTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF07110A.toInt()
-        typeface = Typeface.DEFAULT_BOLD
-        textSize = 10.5f * dp
-        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
-    private val tick = object : Runnable {
-        override fun run() {
-            val t = ((SystemClock.uptimeMillis() - animStart) / animDurationMs).coerceIn(0f, 1f)
-            val inv = 1f - t
-            animProgress = 1f - inv * inv * inv
+    private val workPath = Path()
+    private val arcRect = RectF()
+    private val pathBounds = RectF()
+    private val dashCache = HashMap<Int, DashPathEffect>()
+    private val shadowDx = 0f
+    private val shadowDy = 1.4f * dp
+
+    private val posOffset = IntArray(2)
+    private var offX = 0f
+    private var offY = 0f
+
+    private fun getDashEffect(sq: Float): DashPathEffect {
+        val key = (sq * 2f).roundToInt()
+        return dashCache.getOrPut(key) {
+            DashPathEffect(floatArrayOf(sq * 0.22f, sq * 0.14f), 0f)
+        }
+    }
+
+    fun setArrows(list: List<Arrow>, lightBoard: Boolean = lightThemeBoard) {
+        val sig = buildString(list.size * 32) {
+            append(if (lightBoard) 'L' else 'D')
+            for (a in list) {
+                append('|')
+                append(a.rank).append(':')
+                append(a.x1.roundToInt()).append(',').append(a.y1.roundToInt()).append('>')
+                append(a.x2.roundToInt()).append(',').append(a.y2.roundToInt()).append(':')
+                append(a.color).append(':').append(a.badge ?: "").append(':').append(if (a.dashed) 'd' else 's')
+            }
+        }
+        lightThemeBoard = lightBoard
+        if (sig == lastSignature && list.isNotEmpty()) {
+            arrows = list
             invalidate()
-            if (t < 1f) postOnAnimation(this)
+            return
         }
-    }
+        lastSignature = sig
+        cachedGradKey = ""
+        cachedGrad = null
 
-    fun setBoardTheme(isLightTheme: Boolean) {
-        if (lightThemeBoard != isLightTheme) {
-            lightThemeBoard = isLightTheme
-            invalidate()
-        }
-    }
-
-    fun setCaptureReticleEnabled(enabled: Boolean) {
-        if (captureReticleEnabled != enabled) {
-            captureReticleEnabled = enabled
-            invalidate()
-        }
-    }
-
-    fun setBoardBounds(left: Float, top: Float, right: Float, bottom: Float) {
-        hasBoardBounds = right > left && bottom > top
-        boardLeft = left; boardTop = top; boardRight = right; boardBottom = bottom
-    }
-
-    fun setArrows(list: List<Arrow>) {
-        var primary: Arrow? = null
-        for (i in list.indices) {
-            if (list[i].rank == 0) { primary = list[i]; break }
-        }
-        val newKey = primary?.let {
-            it.moveKey ?: "${(it.fromX / 8f).roundToInt()},${(it.fromY / 8f).roundToInt()}->${(it.toX / 8f).roundToInt()},${(it.toY / 8f).roundToInt()},${it.color}"
-        }
-        val animate = newKey != null && newKey != lastPrimaryKey
-        lastPrimaryKey = newKey
-        arrows.clear()
-        arrows.addAll(list)
-        if (animate) {
-            removeCallbacks(tick)
-            animStart = SystemClock.uptimeMillis()
-            animProgress = 0.25f
-            postOnAnimation(tick)
+        val wasEmpty = arrows.isEmpty()
+        arrows = list
+        if (list.isEmpty()) {
+            appearProgress = 0f
+            animStart = 0L
+            pulseStart = 0L
         } else {
-            animProgress = 1f
-            invalidate()
+            val now = System.nanoTime() / 1_000_000L
+            animFrom = if (wasEmpty) 0f else 0.35f
+            appearProgress = animFrom
+            animStart = now
+            pulseStart = now
         }
-    }
-
-    fun clear() {
-        removeCallbacks(tick)
-        lastPrimaryKey = null
-        arrows.clear()
         invalidate()
     }
 
-    override fun onDetachedFromWindow() {
-        removeCallbacks(tick)
-        super.onDetachedFromWindow()
+    fun setBoardRect(rect: RectF?) {
+        currentBoardRect = rect
+    }
+
+    /** Tahta hafif kaydığında mevcut okları animasyon yenilemeden ve sıçratmadan anında taşır. */
+    fun shiftArrows(dx: Float, dy: Float, newSqSize: Float) {
+        if (arrows.isEmpty() || (abs(dx) < 0.1f && abs(dy) < 0.1f)) return
+        arrows = arrows.map { a ->
+            Arrow(
+                a.x1 + dx, a.y1 + dy, a.x2 + dx, a.y2 + dy, newSqSize,
+                a.color, a.endColor, a.widthFactor, a.opacity, a.laneOffset,
+                a.badge, a.dashed, a.rank, a.isCapture, a.isCheck, a.isPromotion
+            )
+        }
+        cachedGradKey = ""
+        cachedGrad = null
+        invalidate()
+    }
+
+    fun clear() {
+        if (arrows.isEmpty() && lastSignature.isEmpty()) return
+        arrows = emptyList()
+        lastSignature = ""
+        cachedGradKey = ""
+        cachedGrad = null
+        appearProgress = 0f
+        animStart = 0L
+        pulseStart = 0L
+        invalidate()
     }
 
     override fun onDraw(c: Canvas) {
-        val count = arrows.size
-        if (count == 0) return
-        getLocationOnScreen(origin)
-        c.translate(-origin[0].toFloat(), -origin[1].toFloat())
+        if (arrows.isEmpty()) return
 
-        val fade = 0.35f + 0.65f * animProgress
-        var best: Arrow? = null
-        for (i in 0 until count) {
-            if (arrows[i].rank == 0) { best = arrows[i]; break }
-        }
-        if (best != null) drawSquareHighlights(c, best, fade)
+        getLocationOnScreen(posOffset)
+        offX = posOffset[0].toFloat()
+        offY = posOffset[1].toFloat()
 
-        // Çizim sırası (tahsis yok): beklenen cevap (99) → tehdit (98) → rok kalesi (97) → MultiPV (3..1) → #1 (0) → rozetler
-        for (i in 0 until count) if (arrows[i].rank == 99) drawDashedArrow(c, arrows[i], fade)
-        for (i in 0 until count) if (arrows[i].rank == 98) drawDashedArrow(c, arrows[i], 1f)
-        for (i in 0 until count) if (arrows[i].rank == 97) drawArrow(c, arrows[i], fade, fade)
-        for (r in 3 downTo 1) {
-            for (i in 0 until count) {
-                val a = arrows[i]
-                if (a.rank == r) drawArrow(c, a, 1f, 1f)
-            }
+        val nowMs = System.nanoTime() / 1_000_000L
+        var needsNextFrame = false
+
+        if (animStart != 0L) {
+            val t = ((nowMs - animStart) / 145f).coerceIn(0f, 1f)
+            val eased = 1f - (1f - t) * (1f - t) * (1f - t)
+            appearProgress = animFrom + (1f - animFrom) * eased
+            if (t < 1f) needsNextFrame = true else animStart = 0L
+        } else {
+            appearProgress = 1f
         }
-        if (best != null) {
-            drawArrow(c, best, animProgress, fade)
-            if (!best.promotionLabel.isNullOrEmpty() && animProgress > 0.6f) {
-                drawPromotionPill(c, lastTipX, lastTipY, best)
-            }
-        }
-        for (i in 0 until count) {
+
+        val pulseElapsed = nowMs - pulseStart
+        val pulseActive = pulseStart != 0L && pulseElapsed in 0..460L
+        if (pulseActive) needsNextFrame = true
+
+        // İkincil oklar altta, tehdit oku ortada, ana ok en üstte
+        for (i in arrows.indices.reversed()) {
             val a = arrows[i]
-            if (a.rank in 1..3 && !a.badge.isNullOrEmpty()) drawBadge(c, a)
+            if (a.dashed) {
+                drawDashed(c, a, appearProgress)
+            } else {
+                drawArrow(c, a, appearProgress, if (a.rank == 1 && pulseActive) pulseElapsed / 460f else -1f)
+            }
         }
+        if (needsNextFrame) postInvalidateOnAnimation()
     }
 
-    private fun drawSquareHighlights(c: Canvas, a: Arrow, fade: Float) {
-        val half = a.sqSize * 0.45f
-        val arm = a.sqSize * 0.21f
-        sqStrokePaint.color = a.color
-        sqStrokePaint.strokeWidth = (a.sqSize * 0.048f).coerceAtLeast(2.2f * dp)
-
-        sqRect.set(a.toX - half, a.toY - half, a.toX + half, a.toY + half)
-        sqFillPaint.color = a.color
-        sqFillPaint.alpha = (34 * fade).toInt()
-        c.drawRoundRect(sqRect, a.sqSize * 0.12f, a.sqSize * 0.12f, sqFillPaint)
-
-        sqStrokePaint.alpha = (135 * fade).toInt()
-        drawCorners(c, a.fromX, a.fromY, half, arm * 0.85f)
-
-        if (a.isCapture && captureReticleEnabled) {
-            sqStrokePaint.color = 0xFFFB7185.toInt()
-            sqStrokePaint.alpha = (225 * fade).toInt()
-            drawCorners(c, a.toX, a.toY, half, arm)
-            sqStrokePaint.strokeWidth = (a.sqSize * 0.036f).coerceAtLeast(1.8f * dp)
-            c.drawCircle(a.toX, a.toY, a.sqSize * 0.40f, sqStrokePaint)
-        } else {
-            sqStrokePaint.alpha = (210 * fade).toInt()
-            drawCorners(c, a.toX, a.toY, half, arm)
-        }
-    }
-
-    private fun drawCorners(c: Canvas, cx: Float, cy: Float, half: Float, arm: Float) {
-        val l = cx - half; val r = cx + half
-        val t = cy - half; val b = cy + half
-        c.drawLine(l, t + arm, l, t, sqStrokePaint); c.drawLine(l, t, l + arm, t, sqStrokePaint)
-        c.drawLine(r - arm, t, r, t, sqStrokePaint); c.drawLine(r, t, r, t + arm, sqStrokePaint)
-        c.drawLine(l, b - arm, l, b, sqStrokePaint); c.drawLine(l, b, l + arm, b, sqStrokePaint)
-        c.drawLine(r - arm, b, r, b, sqStrokePaint); c.drawLine(r, b, r, b - arm, sqStrokePaint)
-    }
-
-    private fun drawDashedArrow(c: Canvas, a: Arrow, fade: Float) {
-        val dx = a.toX - a.fromX
-        val dy = a.toY - a.fromY
+    private fun buildStraightPath(
+        path: Path,
+        sx: Float, sy: Float, ex: Float, ey: Float,
+        s: Float, h: Float, headLen: Float,
+        backset: Float, targetPad: Float
+    ): Pair<Float, Float>? {
+        val dx = ex - sx
+        val dy = ey - sy
         val dist = hypot(dx, dy)
-        if (dist < 10f) return
-        val sq = a.sqSize
-        val headLen = sq * 0.22f
-        val headHalf = sq * 0.12f
-        val effAlpha = (a.alpha * fade).toInt().coerceIn(0, 255)
+        if (dist <= backset + targetPad + headLen * 0.45f) return null
+        val ux = dx / dist
+        val uy = dy / dist
+        val px = -uy
+        val py = ux
 
-        dashPaint.strokeWidth = (sq * 0.055f).coerceIn(2.6f * dp, 5.2f * dp)
-        dashPaint.color = a.color
-        dashPaint.alpha = effAlpha
+        val startX = sx + ux * backset
+        val startY = sy + uy * backset
+        val tipX = ex - ux * targetPad
+        val tipY = ey - uy * targetPad
+        val baseX = tipX - ux * headLen
+        val baseY = tipY - uy * headLen
 
-        val hux: Float
-        val huy: Float
-        workPath.reset()
-        if (a.isKnight) {
-            val horizFirst = abs(dx) > abs(dy)
-            val cx = if (horizFirst) a.toX else a.fromX
-            val cy = if (horizFirst) a.fromY else a.toY
-            val l1 = hypot(cx - a.fromX, cy - a.fromY)
-            val l2 = hypot(a.toX - cx, a.toY - cy)
-            if (l1 < 8f || l2 < 8f) return
-            val u1x = (cx - a.fromX) / l1; val u1y = (cy - a.fromY) / l1
-            hux = (a.toX - cx) / l2; huy = (a.toY - cy) / l2
-            val startX = a.fromX + u1x * (sq * 0.18f)
-            val startY = a.fromY + u1y * (sq * 0.18f)
-            val tipX = a.toX - hux * (sq * 0.08f)
-            val tipY = a.toY - huy * (sq * 0.08f)
-            val endLineX = tipX - hux * (headLen * 0.65f)
-            val endLineY = tipY - huy * (headLen * 0.65f)
-            val r = min(sq * 0.28f, min(l1 * 0.35f, l2 * 0.35f))
-            workPath.moveTo(startX, startY)
-            workPath.lineTo(cx - u1x * r, cy - u1y * r)
-            workPath.quadTo(cx, cy, cx + hux * r, cy + huy * r)
-            workPath.lineTo(endLineX, endLineY)
-        } else {
-            hux = dx / dist; huy = dy / dist
-            val startX = a.fromX + hux * (sq * 0.18f)
-            val startY = a.fromY + huy * (sq * 0.18f)
-            val tipX = a.toX - hux * (sq * 0.08f)
-            val tipY = a.toY - huy * (sq * 0.08f)
-            val endLineX = tipX - hux * (headLen * 0.65f)
-            val endLineY = tipY - huy * (headLen * 0.65f)
-            workPath.moveTo(startX, startY)
-            workPath.lineTo(endLineX, endLineY)
-        }
-        c.drawPath(workPath, dashPaint)
+        val r = s * 0.5f
+        val notch = headLen * 0.14f
+        val waistX = baseX + ux * notch
+        val waistY = baseY + uy * notch
 
-        val hnx = -huy; val hny = hux
-        val tipX2 = a.toX - hux * (sq * 0.08f)
-        val tipY2 = a.toY - huy * (sq * 0.08f)
-        val baseX = tipX2 - hux * headLen
-        val baseY = tipY2 - huy * headLen
-        workPath.reset()
-        workPath.moveTo(tipX2, tipY2)
-        workPath.lineTo(baseX + hnx * headHalf, baseY + hny * headHalf)
-        workPath.lineTo(baseX - hnx * headHalf, baseY - hny * headHalf)
-        workPath.close()
-        fillPaint.shader = null
-        fillPaint.color = a.color
-        fillPaint.alpha = effAlpha
-        c.drawPath(workPath, fillPaint)
+        path.rewind()
+        path.moveTo(startX + px * r, startY + py * r)
+        path.lineTo(waistX + px * r, waistY + py * r)
+        path.lineTo(baseX + px * h, baseY + py * h)
+        path.lineTo(tipX, tipY)
+        path.lineTo(baseX - px * h, baseY - py * h)
+        path.lineTo(waistX - px * r, waistY - py * r)
+        path.lineTo(startX - px * r, startY - py * r)
+        path.quadTo(startX - ux * (r * 1.18f), startY - uy * (r * 1.18f), startX + px * r, startY + py * r)
+        path.close()
+        return tipX to tipY
     }
 
-    private fun drawBadge(c: Canvas, a: Arrow) {
-        val text = a.badge ?: return
-        var mx: Float
-        var my: Float
-        if (a.isKnight) {
-            val dx = a.toX - a.fromX
-            val dy = a.toY - a.fromY
-            val horizFirst = abs(dx) > abs(dy)
-            val cx = if (horizFirst) a.toX else a.fromX
-            val cy = if (horizFirst) a.fromY else a.toY
-            val l1 = hypot(cx - a.fromX, cy - a.fromY).coerceAtLeast(1f)
-            val u1x = (cx - a.fromX) / l1
-            val u1y = (cy - a.fromY) / l1
-            val n1x = -u1y; val n1y = u1x
-            mx = a.fromX + (cx - a.fromX) * 0.56f + n1x * (a.laneOffset * 1.15f)
-            my = a.fromY + (cy - a.fromY) * 0.56f + n1y * (a.laneOffset * 1.15f)
-        } else {
-            val dx = a.toX - a.fromX
-            val dy = a.toY - a.fromY
-            val dist = hypot(dx, dy).coerceAtLeast(1f)
-            val ux = dx / dist; val uy = dy / dist
-            val nx = -uy; val ny = ux
-            mx = a.fromX + ux * (dist * 0.60f) + nx * (a.laneOffset * 1.15f)
-            my = a.fromY + uy * (dist * 0.60f) + ny * (a.laneOffset * 1.15f)
-        }
-        val tw = badgeTextPaint.measureText(text)
-        val pw = tw + 8f * dp
-        val ph = 15f * dp
-        if (hasBoardBounds) {
-            mx = mx.coerceIn(boardLeft + pw * 0.5f + 2f, (boardRight - pw * 0.5f - 2f).coerceAtLeast(boardLeft + pw * 0.5f))
-            my = my.coerceIn(boardTop + ph * 0.5f + 2f, (boardBottom - ph * 0.5f - 2f).coerceAtLeast(boardTop + ph * 0.5f))
-        }
-        badgeRect.set(mx - pw / 2f, my - ph / 2f, mx + pw / 2f, my + ph / 2f)
-        badgeBgPaint.color = 0xE60D1218.toInt()
-        c.drawRoundRect(badgeRect, 5f * dp, 5f * dp, badgeBgPaint)
-        badgeBorderPaint.color = a.color
-        badgeBorderPaint.alpha = 210
-        c.drawRoundRect(badgeRect, 5f * dp, 5f * dp, badgeBorderPaint)
-        val fm = badgeTextPaint.fontMetrics
-        c.drawText(text, mx, my - (fm.ascent + fm.descent) / 2f, badgeTextPaint)
-    }
+    private fun buildKnightPath(
+        path: Path,
+        sx: Float, sy: Float, ex: Float, ey: Float,
+        sq: Float, s: Float, h: Float, headLen: Float,
+        laneOffset: Float, backset: Float, targetPad: Float
+    ): Pair<Float, Float>? {
+        val dx = ex - sx
+        val dy = ey - sy
+        val horizFirst = abs(dx) > abs(dy)
+        val cx = if (horizFirst) ex else sx
+        val cy = if (horizFirst) sy else ey
 
-    private fun drawPromotionPill(c: Canvas, tipX: Float, tipY: Float, a: Arrow) {
-        val text = a.promotionLabel ?: return
-        val tw = promoTextPaint.measureText(text)
-        val pw = tw + 9f * dp
-        val ph = 17f * dp
-        var mx = tipX + a.sqSize * 0.24f
-        var my = tipY - a.sqSize * 0.24f
-        if (hasBoardBounds) {
-            mx = mx.coerceIn(boardLeft + pw * 0.5f + 2f, (boardRight - pw * 0.5f - 2f).coerceAtLeast(boardLeft + pw * 0.5f))
-            my = my.coerceIn(boardTop + ph * 0.5f + 2f, (boardBottom - ph * 0.5f - 2f).coerceAtLeast(boardTop + ph * 0.5f))
-        }
-        badgeRect.set(mx - pw / 2f, my - ph / 2f, mx + pw / 2f, my + ph / 2f)
-        badgeBgPaint.color = 0xFFFDE047.toInt()
-        c.drawRoundRect(badgeRect, 6f * dp, 6f * dp, badgeBgPaint)
-        badgeBorderPaint.color = 0xFF0A0F18.toInt()
-        badgeBorderPaint.alpha = 200
-        c.drawRoundRect(badgeRect, 6f * dp, 6f * dp, badgeBorderPaint)
-        val fm = promoTextPaint.fontMetrics
-        c.drawText(text, mx, my - (fm.ascent + fm.descent) / 2f, promoTextPaint)
+        val dir1x = if (horizFirst) (if (dx >= 0f) 1f else -1f) else 0f
+        val dir1y = if (horizFirst) 0f else (if (dy >= 0f) 1f else -1f)
+        val dir2x = if (horizFirst) 0f else (if (dx >= 0f) 1f else -1f)
+        val dir2y = if (horizFirst) (if (dy >= 0f) 1f else -1f) else 0f
+
+        val p1x = -dir1y; val p1y = dir1x
+        val p2x = -dir2y; val p2y = dir2x
+
+        val maxLane = sq * 0.19f
+        val lOff = laneOffset.coerceIn(-maxLane, maxLane)
+        val sStartX = sx + p1x * lOff
+        val sStartY = sy + p1y * lOff
+        val cornerX = cx + p1x * lOff + p2x * lOff
+        val cornerY = cy + p1y * lOff + p2y * lOff
+        val tipBaseX = ex + p2x * lOff
+        val tipBaseY = ey + p2y * lOff
+
+        val cross = dir1x * dir2y - dir1y * dir2x
+        val turnSign = if (cross >= 0f) 1f else -1f
+
+        val rIn = (sq * 0.19f).coerceAtLeast(s * 0.55f)
+        val rOut = rIn + 2f * s
+        val rMid = rIn + s
+
+        val leg1Len = hypot(cornerX - sStartX, cornerY - sStartY)
+        val leg2Len = hypot(tipBaseX - cornerX, tipBaseY - cornerY)
+        val useR = minOf(rMid, leg1Len * 0.65f, leg2Len * 0.65f)
+        val actualRin = (useR - s * 0.5f).coerceAtLeast(s * 0.3f)
+        val actualRout = actualRin + s
+        val r = s * 0.5f
+
+        val arcCenterX = cornerX - dir1x * useR + dir2x * useR
+        val arcCenterY = cornerY - dir1y * useR + dir2y * useR
+
+        val startX = sStartX + dir1x * backset
+        val startY = sStartY + dir1y * backset
+        val tipX = tipBaseX - dir2x * targetPad
+        val tipY = tipBaseY - dir2y * targetPad
+        val baseX = tipX - dir2x * headLen
+        val baseY = tipY - dir2y * headLen
+        val notch = headLen * 0.14f
+        val waistX = baseX + dir2x * notch
+        val waistY = baseY + dir2y * notch
+
+        val outerStartX = cornerX - dir1x * useR - p1x * (turnSign * r)
+        val outerStartY = cornerY - dir1y * useR - p1y * (turnSign * r)
+        val innerEndX = cornerX + dir2x * useR + p2x * (turnSign * r)
+        val innerEndY = cornerY + dir2y * useR + p2y * (turnSign * r)
+
+        val angStart = Math.toDegrees(atan2((outerStartY - arcCenterY).toDouble(), (outerStartX - arcCenterX).toDouble())).toFloat()
+        val sweep = if (turnSign > 0f) 90f else -90f
+
+        path.rewind()
+        path.moveTo(startX - p1x * (turnSign * r), startY - p1y * (turnSign * r))
+        path.lineTo(outerStartX, outerStartY)
+        arcRect.set(arcCenterX - actualRout, arcCenterY - actualRout, arcCenterX + actualRout, arcCenterY + actualRout)
+        path.arcTo(arcRect, angStart, sweep, false)
+        path.lineTo(waistX - p2x * (turnSign * r), waistY - p2y * (turnSign * r))
+        path.lineTo(baseX - p2x * (turnSign * h), baseY - p2y * (turnSign * h))
+        path.lineTo(tipX, tipY)
+        path.lineTo(baseX + p2x * (turnSign * h), baseY + p2y * (turnSign * h))
+        path.lineTo(waistX + p2x * (turnSign * r), waistY + p2y * (turnSign * r))
+        path.lineTo(innerEndX, innerEndY)
+        arcRect.set(arcCenterX - actualRin, arcCenterY - actualRin, arcCenterX + actualRin, arcCenterY + actualRin)
+        path.arcTo(arcRect, angStart + sweep, -sweep, false)
+        path.lineTo(startX + p1x * (turnSign * r), startY + p1y * (turnSign * r))
+        path.quadTo(
+            startX - dir1x * (r * 1.18f),
+            startY - dir1y * (r * 1.18f),
+            startX - p1x * (turnSign * r),
+            startY - p1y * (turnSign * r)
+        )
+        path.close()
+        return tipX to tipY
     }
 
     private fun getPrimaryGradient(a: Arrow): LinearGradient {
-        val g = cachedGrad
-        if (g != null && gradFx == a.fromX && gradFy == a.fromY &&
-            gradTx == a.toX && gradTy == a.toY && gradC1 == a.color && gradC2 == a.endColor
-        ) return g
-        return LinearGradient(a.fromX, a.fromY, a.toX, a.toY, a.color, a.endColor, Shader.TileMode.CLAMP).also {
-            cachedGrad = it
-            gradFx = a.fromX; gradFy = a.fromY
-            gradTx = a.toX; gradTy = a.toY
-            gradC1 = a.color; gradC2 = a.endColor
-        }
+        val sx = a.x1 - offX
+        val sy = a.y1 - offY
+        val ex = a.x2 - offX
+        val ey = a.y2 - offY
+        val c1 = a.color or (0xFF shl 24)
+        val c2 = (a.endColor ?: a.color) or (0xFF shl 24)
+        val key = "${sx.roundToInt()},${sy.roundToInt()},${ex.roundToInt()},${ey.roundToInt()},$c1,$c2"
+        val cur = cachedGrad
+        if (cur != null && key == cachedGradKey) return cur
+        val grad = LinearGradient(sx, sy, ex, ey, c1, c2, Shader.TileMode.CLAMP)
+        cachedGradKey = key
+        cachedGrad = grad
+        return grad
     }
 
-    private fun drawArrow(c: Canvas, a: Arrow, progress: Float, fade: Float) {
-        val built = if (a.isKnight) buildKnightPath(a, progress) else buildStraightPath(a, progress)
-        if (!built) return
+    private fun drawArrow(c: Canvas, a: Arrow, progress: Float, pulseT: Float) {
+        val sq = a.sqSize.coerceAtLeast(24f)
+        val dx = a.x2 - a.x1
+        val dy = a.y2 - a.y1
+        val dist = hypot(dx, dy)
+        if (dist < sq * 0.35f) return
 
-        val effectiveAlpha = (a.alpha * fade).toInt().coerceIn(0, 255)
-        val primary = a.rank == 0
-        val companion = a.rank == 97
+        val primary = a.rank == 1
+        val companion = a.rank == 0
+        val widthBase = (sq * (if (primary) 0.148f else 0.112f)).coerceIn(3.5f * dp, 22f * dp)
+        val s = widthBase * a.widthFactor
+        val h = s * 1.56f
+        val headLen = s * 2.15f
+        val backset = sq * (if (primary) 0.15f else 0.19f)
+        val targetPad = sq * (when {
+            a.isCapture -> 0.24f
+            primary -> 0.11f
+            else -> 0.14f
+        })
 
-        shadowPaint.color = Color.BLACK
+        val fDx = abs(dx) / sq
+        val fDy = abs(dy) / sq
+        val isKnight = (abs(fDx - 1f) < 0.35f && abs(fDy - 2f) < 0.35f) ||
+            (abs(fDx - 2f) < 0.35f && abs(fDy - 1f) < 0.35f)
+
+        val sx0 = a.x1 - offX
+        val sy0 = a.y1 - offY
+        val ex0 = a.x2 - offX
+        val ey0 = a.y2 - offY
+
+        val effectiveAlpha = (255f * a.opacity * progress.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
+        if (effectiveAlpha < 8) return
+
+        // Hedef kare vurgusu: alma / şah / terfi veya ilk an nabzı
+        if (primary && a.isCapture) {
+            haloStrokePaint.color = a.endColor ?: a.color
+            haloStrokePaint.strokeWidth = max(2.8f * dp, sq * 0.055f)
+            haloStrokePaint.alpha = (effectiveAlpha * 0.72f).toInt()
+            c.drawCircle(ex0, ey0, sq * 0.42f, haloStrokePaint)
+        } else if (primary && a.isCheck) {
+            haloStrokePaint.color = 0xFFEF4444.toInt()
+            haloStrokePaint.strokeWidth = max(2.6f * dp, sq * 0.05f)
+            haloStrokePaint.alpha = (effectiveAlpha * 0.68f).toInt()
+            c.drawCircle(ex0, ey0, sq * 0.43f, haloStrokePaint)
+        }
+        if (pulseT >= 0f && !a.isCapture) {
+            val easeOut = 1f - (1f - pulseT) * (1f - pulseT)
+            haloStrokePaint.color = a.endColor ?: a.color
+            haloStrokePaint.strokeWidth = (2.6f * (1f - easeOut * 0.5f)) * dp
+            haloStrokePaint.alpha = ((1f - easeOut) * 145f).toInt().coerceIn(0, 255)
+            c.drawCircle(ex0, ey0, sq * (0.28f + 0.16f * easeOut), haloStrokePaint)
+        }
+
+        val tip = if (isKnight) {
+            buildKnightPath(workPath, sx0, sy0, ex0, ey0, sq, s, h, headLen, a.laneOffset, backset, targetPad)
+        } else {
+            val ux = dx / dist; val uy = dy / dist
+            val px = -uy; val py = ux
+            val off = a.laneOffset.coerceIn(-sq * 0.18f, sq * 0.18f)
+            buildStraightPath(workPath, sx0 + px * off, sy0 + py * off, ex0 + px * off, ey0 + py * off, s, h, headLen, backset, targetPad)
+        } ?: return
+
+        // 1) Yumuşak yönlü düşme gölgesi
         c.save()
-        c.translate(0f, 2.5f * dp)
-        shadowPaint.alpha = (effectiveAlpha * (if (primary) 0.22f else 0.13f)).toInt()
+        c.translate(shadowDx, shadowDy)
+        shadowPaint.alpha = (effectiveAlpha * (if (primary) 0.24f else 0.14f)).toInt()
         c.drawPath(workPath, shadowPaint)
         c.restore()
 
-        if (primary) {
-            c.save()
-            c.translate(0f, 1.1f * dp)
-            shadowPaint.alpha = (effectiveAlpha * 0.24f).toInt()
-            c.drawPath(workPath, shadowPaint)
-            c.restore()
+        // 2) Adaptif kontrast dış halkası + gövde (yarı saydamlıkta konturun içe taşmaması için tek katman)
+        val casingColor = if (lightThemeBoard) 0xFF090E15.toInt() else 0xFFF1F5F9.toInt()
+        val casingAlphaRatio = when {
+            primary -> if (lightThemeBoard) 0.72f else 0.56f
+            else -> if (lightThemeBoard) 0.48f else 0.34f
         }
-
-        // Açık/koyu tema uyumlu kontrast kontur (koyu tahtada açık hale)
         casingPaint.strokeWidth = when {
             primary -> if (lightThemeBoard) 2.2f * dp else 2.6f * dp
             companion -> 1.4f * dp
             else -> 1.5f * dp
         }
-        casingPaint.color = if (lightThemeBoard) 0xFF090E15.toInt() else 0xFFF1F5F9.toInt()
-        casingPaint.alpha = (effectiveAlpha * when {
-            primary -> if (lightThemeBoard) 0.72f else 0.56f
-            else -> if (lightThemeBoard) 0.48f else 0.34f
-        }).toInt()
-        c.drawPath(workPath, casingPaint)
+        casingPaint.color = casingColor
 
-        if (primary) {
-            fillPaint.shader = getPrimaryGradient(a)
-            fillPaint.color = Color.WHITE
+        val opaqueColor = a.color or (0xFF shl 24)
+        if (effectiveAlpha < 250) {
+            workPath.computeBounds(pathBounds, true)
+            val pad = casingPaint.strokeWidth + 4f * dp
+            pathBounds.inset(-pad, -pad)
+            val layer = c.saveLayerAlpha(pathBounds, effectiveAlpha)
+            casingPaint.alpha = (255f * casingAlphaRatio).toInt().coerceIn(0, 255)
+            c.drawPath(workPath, casingPaint)
+
+            if (primary) {
+                fillPaint.shader = getPrimaryGradient(a)
+                fillPaint.color = Color.WHITE
+            } else {
+                fillPaint.shader = null
+                fillPaint.color = opaqueColor
+            }
+            fillPaint.alpha = 255
+            c.drawPath(workPath, fillPaint)
+            c.restoreToCount(layer)
         } else {
-            fillPaint.shader = null
-            fillPaint.color = a.color
+            casingPaint.alpha = (effectiveAlpha * casingAlphaRatio).toInt()
+            c.drawPath(workPath, casingPaint)
+
+            if (primary) {
+                fillPaint.shader = getPrimaryGradient(a)
+                fillPaint.color = Color.WHITE
+            } else {
+                fillPaint.shader = null
+                fillPaint.color = opaqueColor
+            }
+            fillPaint.alpha = effectiveAlpha
+            c.drawPath(workPath, fillPaint)
         }
-        fillPaint.alpha = effectiveAlpha
-        c.drawPath(workPath, fillPaint)
+
+        // 3) Kompakt sıralama / terfi rozeti (isteğe bağlı)
+        val badgeText = a.badge
+        if (!badgeText.isNullOrEmpty()) {
+            val br = max(sq * 0.145f, 8.2f * dp)
+            val bx = (tip.first + ex0) * 0.5f
+            val by = (tip.second + ey0) * 0.5f
+            val clampX = currentBoardRect?.let { bx.coerceIn(it.left - offX + br, it.right - offX - br) } ?: bx
+            val clampY = currentBoardRect?.let { by.coerceIn(it.top - offY + br, it.bottom - offY - br) } ?: by
+
+            badgeFillPaint.color = 0xFF0D1117.toInt()
+            badgeFillPaint.alpha = (effectiveAlpha * 0.94f).toInt()
+            c.drawCircle(clampX, clampY, br, badgeFillPaint)
+            badgeStrokePaint.color = a.endColor ?: a.color
+            badgeStrokePaint.alpha = effectiveAlpha
+            c.drawCircle(clampX, clampY, br, badgeStrokePaint)
+            badgeTextPaint.color = Color.WHITE
+            badgeTextPaint.alpha = effectiveAlpha
+            badgeTextPaint.textSize = br * 1.15f
+            val fm = badgeTextPaint.fontMetrics
+            c.drawText(badgeText, clampX, clampY - (fm.ascent + fm.descent) * 0.5f, badgeTextPaint)
+        }
     }
 
-    private fun buildStraightPath(a: Arrow, progress: Float): Boolean {
-        val rawDx = a.toX - a.fromX
-        val rawDy = a.toY - a.fromY
-        val rawDist = hypot(rawDx, rawDy)
-        if (rawDist < 4f) return false
-        val rnx = -rawDy / rawDist
-        val rny = rawDx / rawDist
-
-        val fx = a.fromX + rnx * a.laneOffset
-        val fy = a.fromY + rny * a.laneOffset
-        val tx = a.toX + rnx * (a.laneOffset * 0.35f)
-        val ty = a.toY + rny * (a.laneOffset * 0.35f)
-
-        val dx = tx - fx
-        val dy = ty - fy
+    private fun drawDashed(c: Canvas, a: Arrow, progress: Float) {
+        val sq = a.sqSize.coerceAtLeast(24f)
+        val sx = a.x1 - offX
+        val sy = a.y1 - offY
+        val ex = a.x2 - offX
+        val ey = a.y2 - offY
+        val dx = ex - sx
+        val dy = ey - sy
         val dist = hypot(dx, dy)
-        if (dist < 4f) return false
+        if (dist < sq * 0.3f) return
+        val ux = dx / dist
+        val uy = dy / dist
+        val pad = sq * 0.20f
+        val ax = sx + ux * pad
+        val ay = sy + uy * pad
+        val bx = ex - ux * (pad * 1.2f)
+        val by = ey - uy * (pad * 1.2f)
+        val alpha = (255f * a.opacity * progress.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
+        val w = max(2.8f * dp, sq * 0.088f * a.widthFactor)
+        val dash = getDashEffect(sq)
 
-        val ux = dx / dist; val uy = dy / dist
-        val nx = -uy; val ny = ux
-        val sq = a.sqSize
+        dashedGlowPaint.color = if (lightThemeBoard) 0xFF090E15.toInt() else 0xFFFFFFFF.toInt()
+        dashedGlowPaint.alpha = (alpha * 0.42f).toInt()
+        dashedGlowPaint.strokeWidth = w + 3.2f * dp
+        dashedGlowPaint.pathEffect = dash
+        c.drawLine(ax, ay, bx, by, dashedGlowPaint)
 
-        val primary = a.rank == 0
-        val companion = a.rank == 97
-        val s = sq * when {
-            primary -> 0.072f
-            companion -> 0.040f
-            else -> 0.046f
-        }
-        val headHalf = sq * when {
-            primary -> 0.215f
-            companion -> 0.118f
-            else -> 0.136f
-        }
-        val headLen = sq * when {
-            primary -> 0.35f
-            companion -> 0.21f
-            else -> 0.24f
-        }
+        dashedMainPaint.color = a.color
+        dashedMainPaint.alpha = alpha
+        dashedMainPaint.strokeWidth = w
+        dashedMainPaint.pathEffect = dash
+        c.drawLine(ax, ay, bx, by, dashedMainPaint)
 
-        val tailOff = sq * if (primary) 0.13f else 0.19f
-        val tipPull = sq * 0.03f
-        val tailX = fx + ux * tailOff
-        val tailY = fy + uy * tailOff
-        val fullTipX = tx - ux * tipPull
-        val fullTipY = ty - uy * tipPull
-        val fullLen = hypot(fullTipX - tailX, fullTipY - tailY)
-        if (fullLen < 6f) return false
+        val headLen = sq * 0.28f
+        val ang = atan2(dy, dx)
+        val leftX = bx - headLen * cos(ang - PI / 6.0).toFloat()
+        val leftY = by - headLen * sin(ang - PI / 6.0).toFloat()
+        val rightX = bx - headLen * cos(ang + PI / 6.0).toFloat()
+        val rightY = by - headLen * sin(ang + PI / 6.0).toFloat()
 
-        val scale = 0.36f + 0.64f * progress
-        val curTipX = tailX + (fullTipX - tailX) * scale
-        val curTipY = tailY + (fullTipY - tailY) * scale
-        lastTipX = curTipX; lastTipY = curTipY
-        val curLen = fullLen * scale
-        val effHead = min(headLen, curLen * 0.56f)
-        val baseX = curTipX - ux * effHead
-        val baseY = curTipY - uy * effHead
-        val notch = effHead * 0.20f
-        val neckX = baseX + ux * notch
-        val neckY = baseY + uy * notch
-        val tailBackX = tailX - ux * (s * 1.15f)
-        val tailBackY = tailY - uy * (s * 1.15f)
-
-        workPath.reset()
-        workPath.moveTo(tailX + nx * s, tailY + ny * s)
-        workPath.lineTo(neckX + nx * s, neckY + ny * s)
-        workPath.lineTo(baseX + nx * headHalf, baseY + ny * headHalf)
-        workPath.lineTo(curTipX, curTipY)
-        workPath.lineTo(baseX - nx * headHalf, baseY - ny * headHalf)
-        workPath.lineTo(neckX - nx * s, neckY - ny * s)
-        workPath.lineTo(tailX - nx * s, tailY - ny * s)
-        workPath.quadTo(tailBackX, tailBackY, tailX + nx * s, tailY + ny * s)
-        workPath.close()
-        return true
-    }
-
-    private fun buildKnightPath(a: Arrow, progress: Float): Boolean {
-        val rawDx = a.toX - a.fromX
-        val rawDy = a.toY - a.fromY
-        val horizFirst = abs(rawDx) > abs(rawDy)
-        val rawCx = if (horizFirst) a.toX else a.fromX
-        val rawCy = if (horizFirst) a.fromY else a.toY
-
-        val l1Raw = hypot(rawCx - a.fromX, rawCy - a.fromY)
-        val l2Raw = hypot(a.toX - rawCx, a.toY - rawCy)
-        val sq = a.sqSize
-        if (l1Raw < sq * 1.2f || l2Raw < sq * 0.65f) return buildStraightPath(a, progress)
-
-        val u1x = (rawCx - a.fromX) / l1Raw; val u1y = (rawCy - a.fromY) / l1Raw
-        val u2x = (a.toX - rawCx) / l2Raw; val u2y = (a.toY - rawCy) / l2Raw
-        val n1x = -u1y; val n1y = u1x
-        val n2x = -u2y; val n2y = u2x
-        val cross = u1x * u2y - u1y * u2x
-
-        // laneOffset'i 90° dikliğini bozmadan iki bacağa da uygula
-        val maxLane = sq * 0.16f
-        val lane = a.laneOffset.coerceIn(-maxLane, maxLane)
-        val fx = a.fromX + n1x * lane
-        val fy = a.fromY + n1y * lane
-        val cx = rawCx + n1x * lane + n2x * (lane * 0.45f)
-        val cy = rawCy + n1y * lane + n2y * (lane * 0.45f)
-        val tx = a.toX + n2x * (lane * 0.45f)
-        val ty = a.toY + n2y * (lane * 0.45f)
-
-        val l1 = (cx - fx) * u1x + (cy - fy) * u1y
-        val l2 = (tx - cx) * u2x + (ty - cy) * u2y
-        if (l1 < sq * 0.9f || l2 < sq * 0.52f) return buildStraightPath(a, progress)
-
-        val primary = a.rank == 0
-        val s = sq * if (primary) 0.072f else 0.046f
-        val headHalf = sq * if (primary) 0.215f else 0.136f
-        val headLen = sq * if (primary) 0.35f else 0.24f
-        val tailOff = sq * if (primary) 0.14f else 0.19f
-
-        // Eşmerkezli yay yarıçapları (iç/dış kenar kalınlığı her noktada sabit = 2*s)
-        val avail = min(l1 - tailOff - s, l2 - headLen - sq * 0.04f).coerceAtLeast(s * 0.4f)
-        val rIn = min(s * 0.90f, avail * 0.65f).coerceAtLeast(s * 0.25f)
-        val rOut = rIn + s * 2f
-        val rPlus = if (cross > 0f) rIn else rOut
-        val rMinus = if (cross > 0f) rOut else rIn
-        val cornerClear = s + rIn
-
-        val tipFrac = 0.70f + 0.27f * progress
-        val curL2 = (l2 * tipFrac)
-            .coerceAtLeast(cornerClear + headLen + sq * 0.04f)
-            .coerceAtMost(l2 - sq * 0.03f)
-        val effHead = headLen.coerceAtMost((curL2 - cornerClear - sq * 0.02f).coerceAtLeast(sq * 0.15f))
-        val baseL2 = curL2 - effHead
-        val notch = effHead * 0.20f
-
-        val tailX = fx + u1x * tailOff
-        val tailY = fy + u1y * tailOff
-        val tailBackX = tailX - u1x * (s * 1.15f)
-        val tailBackY = tailY - u1y * (s * 1.15f)
-
-        val tipX = cx + u2x * curL2
-        val tipY = cy + u2y * curL2
-        lastTipX = tipX; lastTipY = tipY
-        val baseX = cx + u2x * baseL2
-        val baseY = cy + u2y * baseL2
-        val neckX = baseX + u2x * notch
-        val neckY = baseY + u2y * notch
-
-        val cpx = cx + (n1x + n2x) * s
-        val cpy = cy + (n1y + n2y) * s
-        val cmx = cx - (n1x + n2x) * s
-        val cmy = cy - (n1y + n2y) * s
-
-        workPath.reset()
-        workPath.moveTo(tailX + n1x * s, tailY + n1y * s)
-        workPath.lineTo(cpx - u1x * rPlus, cpy - u1y * rPlus)
-        workPath.quadTo(cpx, cpy, cpx + u2x * rPlus, cpy + u2y * rPlus)
-        workPath.lineTo(neckX + n2x * s, neckY + n2y * s)
-        workPath.lineTo(baseX + n2x * headHalf, baseY + n2y * headHalf)
-        workPath.lineTo(tipX, tipY)
-        workPath.lineTo(baseX - n2x * headHalf, baseY - n2y * headHalf)
-        workPath.lineTo(neckX - n2x * s, neckY - n2y * s)
-        workPath.lineTo(cmx + u2x * rMinus, cmy + u2y * rMinus)
-        workPath.quadTo(cmx, cmy, cmx - u1x * rMinus, cmy - u1y * rMinus)
-        workPath.lineTo(tailX - n1x * s, tailY - n1y * s)
-        workPath.quadTo(tailBackX, tailBackY, tailX + n1x * s, tailY + n1y * s)
-        workPath.close()
-        return true
+        dashedGlowPaint.pathEffect = null
+        dashedMainPaint.pathEffect = null
+        workPath.rewind()
+        workPath.moveTo(leftX, leftY)
+        workPath.lineTo(bx, by)
+        workPath.lineTo(rightX, rightY)
+        c.drawPath(workPath, dashedGlowPaint)
+        c.drawPath(workPath, dashedMainPaint)
     }
 }

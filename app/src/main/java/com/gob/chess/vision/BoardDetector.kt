@@ -60,6 +60,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
     private var previous: IntArray? = null
     private var processed: IntArray? = null
     private var accepted: IntArray? = null
+    private var acceptedRect: BoardRect? = null
     private var still = 0
     private var bad = 0
     private var retryCount = 0
@@ -101,7 +102,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
     }
 
     private fun resetGame() {
-        previous = null; processed = null; accepted = null
+        previous = null; processed = null; accepted = null; acceptedRect = null
         still = 0; bad = 0; retryCount = 0; retryAt = 0L; rejectStreak = 0
         blackBottom = null; loggedBoard = false
         templates.clear()
@@ -174,6 +175,8 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         val forcedRead = forceReadNext && manual != null
         var r = rect
         var shiftedEvent: Event.Shifted? = null
+        val micro = if (!forcedRead && r != null) BoardLocator.microSnap(f, r) else null
+        val keptExisting = !forcedRead && r != null && (micro != null || BoardLocator.isBoard(f, r, relaxed = true))
 
         if (forcedRead) {
             val snapped = manual?.let { BoardLocator.microSnap(f, it) ?: it }
@@ -185,12 +188,11 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
             }
             forceReadNext = false
             bad = 0; nextLocateAt = 0L; searchStartAt = 0L
-        } else if (r != null && BoardLocator.isBoard(f, r, relaxed = true)) {
+        } else if (keptExisting && r != null) {
             bad = 0; nextLocateAt = 0L; searchStartAt = 0L
             // Her karede ultra-hızlı mikro-snap: periyodik duraklama olmadan <0.5px kilit!
-            val snapped = BoardLocator.microSnap(f, r)
-            if (snapped != null) {
-                val smooth = smoothRect(snapped, now)
+            if (micro != null) {
+                val smooth = smoothRect(micro, now)
                 val jump = max(abs(smooth.fx - r.fx), abs(smooth.fy - r.fy))
                 val scaleDiff = max(abs(smooth.fWidth - r.fWidth), abs(smooth.fHeight - r.fHeight))
                 if (jump > 0.25f || scaleDiff > 0.25f) {
@@ -214,11 +216,11 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
                 if (bad >= 2) needsFullFrame = true
                 return Event.Idle
             }
-            val m = manual?.let { c ->
+            val near = lastRect?.let { BoardLocator.snap(f, it) }
+            val m = if (near == null) manual?.let { c ->
                 c.takeIf { BoardLocator.isBoard(f, it, relaxed = true) } ?: BoardLocator.snap(f, c)
-            }
-            val near = if (m == null) lastRect?.let { BoardLocator.snap(f, it) } else null
-            r = m ?: near ?: if (autoLocate && now >= nextLocateAt) {
+            } else null
+            r = near ?: m ?: if (autoLocate && now >= nextLocateAt) {
                 nextLocateAt = now + adaptiveLocateGapMs(now)
                 BoardLocator.locate(f)
             } else null
@@ -258,6 +260,17 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         }
         needsFullFrame = false
 
+        val accR = acceptedRect
+        if (!forcedRead && accR != null && (
+                max(abs(area.fx - accR.fx), abs(area.fy - accR.fy)) >= 3.0f ||
+                    max(abs(area.fWidth - accR.fWidth), abs(area.fHeight - accR.fHeight)) >= 3.0f
+                )
+        ) {
+            accepted = null
+            acceptedRect = null
+            processed = null
+        }
+
         val cur = SquareAnalyzer.sample(f, area)
         val prev = previous
         previous = cur
@@ -276,14 +289,16 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         if (!forcedRead && sameRaw && !retrying) return shiftedEvent ?: Event.Idle
 
         // 1) Tier-1: Kenar-enerjili + kütle merkezi korumalı hızlı optik yol (~1 ms)
+        var rawDiff: SquareAnalyzer.PieceDiff? = null
         val knownBlack = blackBottom
         val currentPlacement = tracker.placement
         if (!forcedRead && acc != null && knownBlack != null && currentPlacement != null && !retrying) {
-            val rawDiff = SquareAnalyzer.pieceDiff(acc, cur)
-            val fenDiff = if (knownBlack) rawDiff.reversed() else rawDiff
+            val rd = SquareAnalyzer.pieceDiff(acc, cur)
+            rawDiff = rd
+            val fenDiff = if (knownBlack) rd.reversed() else rd
             when (val fast = tracker.tryFastMove(fenDiff)) {
                 is GameTracker.Update.Position -> {
-                    accepted = cur; processed = cur; emittedRect = area
+                    accepted = cur; acceptedRect = area; processed = cur; emittedRect = area
                     retryCount = 0; retryAt = 0L; rejectStreak = 0
                     val dt = (elapsedNow() - t0).coerceAtLeast(1L)
                     return Event.Position(fast.fen, fast.posCmd, area, knownBlack, false, fast.source, dt, area.rmsePx, area.isLightTheme)
@@ -295,13 +310,13 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
                 else -> Unit
             }
 
-            // 2) Tier-2: Tema şablon önbelleği (terfi, geçerken alma, 2-ply dahil ~1-2 ms)
+            // 2) Tier-2: Tema şablon önbelleği (geçerken alma, 2-ply dahil ~1-2 ms)
             val tplProbs = templates.classifyChanged(cur, fenDiff, currentPlacement, knownBlack)
             if (tplProbs != null) {
                 val changedMask = BooleanArray(64) { fenDiff.diffCount[it] >= 5 }
                 when (val tpl = tracker.acceptMovesOnly(tplProbs, changedMask, "TPL")) {
                     is GameTracker.Update.Position -> {
-                        accepted = cur; processed = cur; emittedRect = area
+                        accepted = cur; acceptedRect = area; processed = cur; emittedRect = area
                         retryCount = 0; retryAt = 0L; rejectStreak = 0
                         val dt = (elapsedNow() - t0).coerceAtLeast(1L)
                         return Event.Position(tpl.fen, tpl.posCmd, area, knownBlack, false, tpl.source, dt, area.rmsePx, area.isLightTheme)
@@ -315,8 +330,12 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
             }
         }
 
-        // 3) Stabilite kapısı (sadece ağır ONNX'e düşerken)
-        val isStable = prev != null && SquareAnalyzer.pieceDiff(prev, cur).diffCount.none { it >= 5 }
+        // 3) Stabilite kapısı (prev === acc iken mevcut rawDiff'i tekrar kullan)
+        val isStable = when {
+            prev == null -> false
+            rawDiff != null && prev === acc -> rawDiff.diffCount.none { it >= 5 }
+            else -> SquareAnalyzer.pieceDiff(prev, cur).diffCount.none { it >= 5 }
+        }
         still = if (isStable) still + 1 else 0
         if (!forcedRead && !retrying && still < requiredStill.coerceIn(1, 2)) {
             return shiftedEvent ?: Event.Idle
@@ -360,7 +379,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
 
         return when (val u = tracker.accept(probs, changed, marks, !black, retrying || forcedRead)) {
             is GameTracker.Update.Position -> {
-                accepted = cur; emittedRect = area
+                accepted = cur; acceptedRect = area; emittedRect = area
                 retryCount = 0; retryAt = 0L; rejectStreak = 0
                 templates.learn(cur, probs, marks, black)
                 val dt = (elapsedNow() - t0).coerceAtLeast(1L)
@@ -369,6 +388,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
             GameTracker.Update.Unchanged -> {
                 if (seen == tracker.placement) {
                     accepted = cur
+                    acceptedRect = area
                     templates.learn(cur, probs, marks, black)
                 }
                 retryCount = 0; retryAt = 0L; rejectStreak = 0

@@ -38,7 +38,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
-            text = "v7.0 · Alt-piksel algılama & pro oklar"; textSize = 13f
+            text = "v${BuildConfig.VERSION_NAME} · Alt-piksel algılama & pro oklar"; textSize = 13f
             setTextColor(0xFF8B949E.toInt()); setPadding(0, px(4), 0, px(24))
         })
         status = TextView(this).apply {
@@ -69,7 +69,7 @@ class MainActivity : Activity() {
                 2) BAŞLAT → balon gelir, tahta alt-piksel hassasiyetle kilitlenir
                 3) ⚙ kısa bas = büyüteçli kalibrasyon + ince 1px/4px yön tuşları, uzun bas = ayarlar
                 4) Balona çift dokun = mini mod · ⚠ = rakip tehdit okunu anında aç/kapat
-                5) 10 sn tahta görünmezse “Oyun bulunamadı” deyip kapanır
+                5) ~12,5 sn tahta görünmezse “Oyun bulunamadı” deyip kapanır
             """.trimIndent()
             textSize = 12f; setTextColor(0xFF8B949E.toInt()); setPadding(0, px(28), 0, 0)
         })
