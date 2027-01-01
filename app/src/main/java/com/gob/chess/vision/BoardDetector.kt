@@ -231,16 +231,17 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
                 return if (gap > LOST_MS) Event.Lost else Event.Searching(clearUi = gap > CLEAR_UI_MS)
             }
 
+            val found = r
             val wasGap = now - lastSeen > RESET_GAP_MS
             val largeJump = lastRect?.let {
                 val posTol = max(44f, it.fWidth * 0.14f)
                 val sizeTol = max(24f, it.fWidth * 0.10f)
-                abs(r.fx - it.fx) > posTol || abs(r.fy - it.fy) > posTol ||
-                    abs(r.fWidth - it.fWidth) > sizeTol || abs(r.fHeight - it.fHeight) > sizeTol
+                abs(found.fx - it.fx) > posTol || abs(found.fy - it.fy) > posTol ||
+                    abs(found.fWidth - it.fWidth) > sizeTol || abs(found.fHeight - it.fHeight) > sizeTol
             } ?: true
 
             resetFilters()
-            r = smoothRect(r, now)
+            r = smoothRect(found, now)
             if (wasGap || largeJump) {
                 resetGame()
             } else {
