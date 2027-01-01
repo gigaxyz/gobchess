@@ -149,26 +149,6 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         }
     }
 
-    private fun inferScreenOrderMidGame(rawSeen: String, black: Boolean): Boolean? {
-        if (!black) return null
-        var wCount = 0; var bCount = 0
-        var wRowSum = 0f; var bRowSum = 0f
-        for (i in 0 until 64) {
-            val ch = rawSeen[i]
-            if (ch == '.') continue
-            val row = (i / 8).toFloat()
-            if (ch.isUpperCase()) { wRowSum += row; wCount++ }
-            else { bRowSum += row; bCount++ }
-        }
-        if (wCount < 4 || bCount < 4) return null
-        val diff = (wRowSum / wCount) - (bRowSum / bCount)
-        return when {
-            diff < -2.2f -> true  // Beyazlar üstte, siyahlar altta -> ekran sırası!
-            diff > 2.2f -> false  // Siyahlar üstte, beyazlar altta -> FEN sırası!
-            else -> null
-        }
-    }
-
     fun process(f: Frame, now: Long): Event {
         val t0 = now
         if (lastSeen == 0L) lastSeen = now
@@ -289,13 +269,18 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
         val retrying = !forcedRead && sameRaw && retryAt != 0L && now >= retryAt
         if (!forcedRead && sameRaw && !retrying) return shiftedEvent ?: Event.Idle
 
+        val accDiff = if (!forcedRead && acc != null) SquareAnalyzer.pieceDiff(acc, cur) else null
+        val isStable = when {
+            prev == null -> false
+            accDiff != null && prev === acc -> accDiff.diffCount.none { it >= 5 }
+            else -> SquareAnalyzer.pieceDiff(prev, cur).diffCount.none { it >= 5 }
+        }
+
         // 1) Tier-1: Kenar-enerjili + kütle merkezi korumalı hızlı optik yol (~1 ms)
-        var rawDiff: SquareAnalyzer.PieceDiff? = null
         val knownBlack = blackBottom
         val currentPlacement = tracker.placement
-        if (!forcedRead && acc != null && knownBlack != null && currentPlacement != null && !retrying) {
-            val rd = SquareAnalyzer.pieceDiff(acc, cur)
-            rawDiff = rd
+        if (!forcedRead && acc != null && knownBlack != null && currentPlacement != null && !retrying && isStable) {
+            val rd = accDiff ?: SquareAnalyzer.pieceDiff(acc, cur)
             val fenDiff = if (knownBlack) rd.reversed() else rd
             when (val fast = tracker.tryFastMove(fenDiff)) {
                 is GameTracker.Update.Position -> {
@@ -331,14 +316,9 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
             }
         }
 
-        // 3) Stabilite kapısı (prev === acc iken mevcut rawDiff'i tekrar kullan)
-        val isStable = when {
-            prev == null -> false
-            rawDiff != null && prev === acc -> rawDiff.diffCount.none { it >= 5 }
-            else -> SquareAnalyzer.pieceDiff(prev, cur).diffCount.none { it >= 5 }
-        }
+        // 3) Stabilite kapısı (sadece ağır ONNX'e düşerken)
         still = if (isStable) still + 1 else 0
-        if (!forcedRead && !retrying && still < requiredStill.coerceIn(1, 2)) {
+        if (!forcedRead && !retrying && still < requiredStill.coerceIn(1, 3)) {
             return shiftedEvent ?: Event.Idle
         }
 
@@ -366,7 +346,7 @@ class BoardDetector(private val recognizer: PieceRecognizer, private val tracker
             } else blackBottom!!
         blackBottom = black
 
-        val effectiveScreenOrder = outputIsScreenOrder ?: inferScreenOrderMidGame(rawSeen, black) ?: false
+        val effectiveScreenOrder = outputIsScreenOrder ?: false
         val probs = if (effectiveScreenOrder && black) reading.probs.reversedArray() else reading.probs
         val seen = PositionDecoder.argmax(probs)
         if (!loggedBoard) {

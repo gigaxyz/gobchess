@@ -20,6 +20,20 @@ object AppLog {
     fun init(context: Context) {
         val dir = context.getExternalFilesDir(null) ?: context.filesDir
         logFile = File(dir, "gobchess.log")
+        hookCrashes()
+    }
+
+    private var hooked = false
+
+    /** Uygulama çökerse nedeni loga eşzamanlı yazılır. */
+    private fun hookCrashes() {
+        if (hooked) return
+        hooked = true
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error ->
+            try { logFile?.appendText("${Date()} CRASH ${error.stackTraceToString()}\n") } catch (_: Throwable) {}
+            previous?.uncaughtException(Thread.currentThread(), error)
+        }
     }
 
     fun i(msg: String) = write("I", msg)

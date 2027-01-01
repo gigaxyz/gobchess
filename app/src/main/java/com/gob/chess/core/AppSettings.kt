@@ -50,4 +50,12 @@ class AppSettings(context: Context) {
     var hapticFeedback: Boolean
         get() = prefs.getBoolean("haptic_feedback", true)
         set(v) = prefs.edit().putBoolean("haptic_feedback", v).apply()
+
+    var showThreatArrow: Boolean
+        get() = prefs.getBoolean("threat_arrow", false)
+        set(v) = prefs.edit().putBoolean("threat_arrow", v).apply()
+
+    var showOpponentMoves: Boolean
+        get() = prefs.getBoolean("opponent_moves", true)
+        set(v) = prefs.edit().putBoolean("opponent_moves", v).apply()
 }

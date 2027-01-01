@@ -264,7 +264,7 @@ class Stockfish(private val path: String) : AutoCloseable {
         process = p
         reader = p.inputStream.bufferedReader()
         lastMultiPv = -1
-        val threads = 2
+        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val bootGuard = watchdog.schedule(Runnable { p.destroyForcibly() }, 10_000L, TimeUnit.MILLISECONDS)
         try {
             send("uci")

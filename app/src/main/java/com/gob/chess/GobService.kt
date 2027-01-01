@@ -201,8 +201,8 @@ class GobService : AccessibilityService() {
     }
 
     private fun applySettings() {
-        detector.autoLocate = settings.autoLocate
-        detector.requiredStill = settings.requiredStill
+        detector.autoLocate = settings.autoDetectBoard
+        detector.requiredStill = settings.stabilityLevel + 1
         detector.forcedBlackBottom = when (settings.sideMode) { 1 -> false; 2 -> true; else -> null }
     }
 
@@ -503,7 +503,7 @@ class GobService : AccessibilityService() {
                 i == 1 -> 0.80f
                 else -> 0.72f
             }
-            val baseAlpha = settings.arrowOpacity
+            val baseAlpha = settings.arrowOpacity / 100f
             val opacity = when {
                 !myTurn -> (baseAlpha * 0.82f).coerceAtLeast(0.45f)
                 i == 0 -> baseAlpha
@@ -526,7 +526,7 @@ class GobService : AccessibilityService() {
 
         // Birinci hamle için beklenen rakip cevabı (kesikli yardımcı ok)
         val best = visible.firstOrNull()
-        if (myTurn && settings.showOpponentReply && best?.reply != null && best.reply.length >= 4) {
+        if (myTurn && settings.showExpectedReply && best?.reply != null && best.reply.length >= 4) {
             val ra = BoardGeometry.squareToScreen(best.reply.substring(0, 2), r, black)
             val rb = BoardGeometry.squareToScreen(best.reply.substring(2, 4), r, black)
             out.add(
