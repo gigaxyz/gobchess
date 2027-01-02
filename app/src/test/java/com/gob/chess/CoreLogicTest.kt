@@ -55,10 +55,23 @@ class CoreLogicTest {
 
     @Test
     fun trackerHandlesEnPassantFastMove() {
-        val fen = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3"
+        // En passant hakkı yalnızca gerçek hamle zincirinden (d7d5 sonrası) doğar;
+        // tek kare görüntüsünden (accept) '-' olarak başlar.
         val tracker = GameTracker()
-        val init = tracker.accept(probsOf(PositionDecoder.expand(fen)), null, BooleanArray(64), true, true)
+        val init = tracker.accept(startProbs(), null, BooleanArray(64), true, true)
         assertTrue(init is GameTracker.Update.Position)
+
+        val steps = listOf(
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR" to intArrayOf(52, 36), // e2e4
+            "rnbqkbnr/1ppppppp/p7/8/4P3/8/PPPP1PPP/RNBQKBNR" to intArrayOf(8, 16),  // a7a6
+            "rnbqkbnr/1ppppppp/p7/4P3/8/8/PPPP1PPP/RNBQKBNR" to intArrayOf(36, 28), // e4e5
+            "rnbqkbnr/1pp1pppp/p7/3pP3/8/8/PPPP1PPP/RNBQKBNR" to intArrayOf(11, 27) // d7d5
+        )
+        for ((placement, sqs) in steps) {
+            val ch = BooleanArray(64).apply { sqs.forEach { this[it] = true } }
+            val step = tracker.acceptMovesOnly(probsOf(PositionDecoder.expand(placement)), ch, "TPL")
+            assertTrue("Ara hamle başarısız ($placement): $step", step is GameTracker.Update.Position)
+        }
 
         // e5 (sq 28) -> d6 (sq 19), d5 (sq 27) boşalır
         val diff = SquareAnalyzer.PieceDiff(
